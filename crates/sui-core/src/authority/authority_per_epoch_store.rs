@@ -311,6 +311,40 @@ pub struct ExecutionComponents {
 #[path = "../unit_tests/authority_per_epoch_store_tests.rs"]
 pub mod authority_per_epoch_store_tests;
 
+/// The consensus handler records the block that carried a user transaction into consensus, and
+/// execution reads it to observe `consensus_inclusion_to_execution_latency`. The handler picks
+/// the first block in commit order that this validator authored, and otherwise the first block
+/// in commit order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConsensusInclusion {
+    pub(crate) block_timestamp_ms: u64,
+    /// This validator authored the block, so the same host produced the block timestamp and the
+    /// execution end time. A wall-clock step on the host still shifts the difference, because
+    /// consensus derives block timestamps from monotonic time since it started.
+    pub(crate) own_block: bool,
+    pub(crate) gas_band: &'static str,
+}
+
+impl ConsensusInclusion {
+    pub(crate) fn block_label(&self) -> &'static str {
+        if self.own_block { "own" } else { "peer" }
+    }
+}
+
+pub(crate) fn gas_price_band(gas_price: u64, reference_gas_price: u64) -> &'static str {
+    let gas_price = u128::from(gas_price);
+    let rgp = u128::from(reference_gas_price.max(1));
+    if gas_price < rgp * 2 {
+        "lt_2x"
+    } else if gas_price < rgp * 5 {
+        "2x_5x"
+    } else if gas_price < rgp * 20 {
+        "5x_20x"
+    } else {
+        "ge_20x"
+    }
+}
+
 pub struct AuthorityPerEpochStore {
     /// The name of this authority.
     pub(crate) name: AuthorityName,
@@ -359,6 +393,14 @@ pub struct AuthorityPerEpochStore {
     /// insert, and pruned on checkpoint finalization. Consulted when reporting effects over
     /// RPC to refuse reporting effects that differ from previously signed effects.
     signed_effects_digests_cache: DashMap<TransactionDigest, TransactionEffectsDigest>,
+
+    /// The map holds the inclusion of each user transaction that the consensus handler
+    /// sequenced in this epoch and that has not executed yet. Execution removes the entry, and
+    /// `expire_consensus_inclusions` removes entries that execution never consumed.
+    consensus_inclusions: DashMap<TransactionDigest, ConsensusInclusion>,
+    /// The digests of each `record_consensus_inclusions` call, in insertion order, with the
+    /// local time of the call.
+    consensus_inclusion_batches: Mutex<VecDeque<(u64, Vec<TransactionDigest>)>>,
 
     /// Cancellation token used to signal epoch termination to all in-flight tasks.
     epoch_alive_token: CancellationToken,
@@ -1069,6 +1111,8 @@ impl AuthorityPerEpochStore {
             running_root_notify_read: NotifyRead::new(),
             executed_digests_notify_read: NotifyRead::new(),
             signed_effects_digests_cache,
+            consensus_inclusions: DashMap::new(),
+            consensus_inclusion_batches: Mutex::new(VecDeque::new()),
             end_of_publish: Mutex::new(end_of_publish),
             mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
             version_assignment_mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
@@ -1563,6 +1607,57 @@ impl AuthorityPerEpochStore {
 
     pub fn reference_gas_price(&self) -> u64 {
         self.epoch_start_state().reference_gas_price()
+    }
+
+    /// Records the inclusions of one commit. `inserted_at_ms` is local time, and
+    /// `expire_consensus_inclusions` uses it to drop entries that were never consumed.
+    pub(crate) fn record_consensus_inclusions(
+        &self,
+        inserted_at_ms: u64,
+        inclusions: Vec<(TransactionDigest, ConsensusInclusion)>,
+    ) {
+        if inclusions.is_empty() {
+            return;
+        }
+        let mut digests = Vec::with_capacity(inclusions.len());
+        for (digest, inclusion) in inclusions {
+            self.consensus_inclusions.insert(digest, inclusion);
+            digests.push(digest);
+        }
+        self.consensus_inclusion_batches
+            .lock()
+            .push_back((inserted_at_ms, digests));
+    }
+
+    pub(crate) fn take_consensus_inclusion(
+        &self,
+        digest: &TransactionDigest,
+    ) -> Option<ConsensusInclusion> {
+        self.consensus_inclusions.remove(digest).map(|(_, v)| v)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn num_consensus_inclusions(&self) -> usize {
+        self.consensus_inclusions.len()
+    }
+
+    /// Removes the entries recorded before `inserted_before_ms` that execution has not
+    /// consumed, and returns how many it removed. The cost is proportional to the number of
+    /// entries recorded in the expired batches.
+    pub(crate) fn expire_consensus_inclusions(&self, inserted_before_ms: u64) -> u64 {
+        let mut expired = 0;
+        let mut batches = self.consensus_inclusion_batches.lock();
+        while let Some((inserted_at_ms, _)) = batches.front()
+            && *inserted_at_ms < inserted_before_ms
+        {
+            let (_, digests) = batches.pop_front().unwrap();
+            for digest in digests {
+                if self.consensus_inclusions.remove(&digest).is_some() {
+                    expired += 1;
+                }
+            }
+        }
+        expired
     }
 
     /// Records user transactions in the submitted-transaction cache for gas-price-based
