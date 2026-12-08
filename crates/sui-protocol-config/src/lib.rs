@@ -1461,10 +1461,22 @@ struct FeatureFlags {
 
     // If true, node-to-node TLS (consensus, the consensus address prober, validator gRPC) offers
     // X25519MLKEM768 ahead of the classical groups. A peer without this still connects, on
-    // X25519. Consensus, the prober and a node's validator clients read this flag every epoch.
-    // The validator gRPC server reads it when it is built and keeps that for as long as it runs.
+    // X25519. Consensus, the prober and a node's validator clients read this flag and the next
+    // one every epoch. The validator gRPC server reads them when it is built and keeps that for
+    // as long as it runs.
     #[serde(skip_serializing_if = "is_false")]
     tls_pq_key_exchange: bool,
+
+    // If true, the same TLS takes the certificate of a key other than the network key, if the
+    // network key signs for it. A node with a `pq-network-key` (ML-DSA-44) shows its own to
+    // peers that list the scheme. A peer without this still connects, on the certificates of
+    // the network keys.
+    // Keep it off until the identity extension in sui-tls has a real OID, it's a placeholder now.
+    // Turning it on alone isn't post-quantum auth: until nodes record each other's keys
+    // (`Allower::auth_public_key`, `TlsOptions::client_config`), a peer can still connect on
+    // its network key alone.
+    #[serde(skip_serializing_if = "is_false")]
+    tls_pq_auth: bool,
 }
 
 fn is_false(b: &bool) -> bool {

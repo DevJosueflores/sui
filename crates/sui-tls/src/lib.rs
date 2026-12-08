@@ -100,7 +100,7 @@ pub struct TlsOptions {
 }
 
 impl TlsOptions {
-    /// A config with a part on is built on aws-lc-rs: ring has no X25519MLKEM768.
+    /// Either part needs aws-lc-rs: ring has no X25519MLKEM768 and no ML-DSA.
     fn any_on(&self) -> bool {
         self.pq_key_exchange || self.auth_keys
     }
@@ -532,10 +532,23 @@ mod tests {
     fn auth_public_key_is_stable() {
         use fastcrypto::encoding::{Encoding, Hex};
 
-        let AuthPublicKey::Ed25519(public_key) = AuthPrivateKey::Ed25519([9; 32]).public_key();
+        let AuthPublicKey::Ed25519(public_key) = AuthPrivateKey::Ed25519([9; 32]).public_key()
+        else {
+            panic!("not an Ed25519 key");
+        };
         assert_eq!(
             Hex::encode(public_key),
             "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618"
+        );
+
+        let AuthPublicKey::MlDsa44(public_key) = AuthPrivateKey::MlDsa44([7; 32]).public_key()
+        else {
+            panic!("not an ML-DSA-44 key");
+        };
+        assert_eq!(public_key.len(), 1312);
+        assert_eq!(
+            sha256_hex(&public_key),
+            "86c769d3b468de487eb9a09f242f7fa0b997a07ef4ded49627e7bf9539f28b62"
         );
     }
 
@@ -561,6 +574,10 @@ mod tests {
             digest(AuthPrivateKey::Ed25519([9; 32])),
             "fc5ad8c17c62790636b70c0cdd5da1db286ed1f0788271c84f590353e6b4363c"
         );
+        assert_eq!(
+            digest(AuthPrivateKey::MlDsa44([9; 32])),
+            "457a76248b779277b810d4fd51158909fc59dab360c893bb14e1fa570a8b8e8d"
+        );
     }
 
     fn name() -> String {
@@ -574,7 +591,7 @@ mod tests {
     type Scheme = fn([u8; 32]) -> AuthPrivateKey;
 
     /// Every scheme a separate key can be of.
-    const SCHEMES: [Scheme; 1] = [AuthPrivateKey::Ed25519];
+    const SCHEMES: [Scheme; 2] = [AuthPrivateKey::Ed25519, AuthPrivateKey::MlDsa44];
 
     fn options(pq_key_exchange: bool, auth_keys: bool, key: Option<Scheme>) -> TlsOptions {
         let mut seed = [0; 32];
@@ -857,6 +874,24 @@ mod tests {
         }
     }
 
+    /// A client that does not list ML-DSA-44 gets the Ed25519 cert from that server.
+    #[test]
+    fn ml_dsa_44_cert_is_only_shown_when_asked() {
+        let server = Node::new(Some(with_key(AuthPrivateKey::MlDsa44)));
+        let tls = server.tls.as_ref().unwrap();
+        let server_config = Arc::new(tls.server_config(server.private_key(), name()));
+
+        let key_exchange_only = options(true, false, None);
+        for does_not_ask in [
+            create_rustls_client_config(server.public_key(), name(), None),
+            key_exchange_only.client_config(server.public_key(), None, name(), None),
+        ] {
+            let seen = handshake(&Arc::new(does_not_ask), &server_config).unwrap();
+            assert_eq!(auth_key(&seen.server_cert), None);
+            assert!(seen.client_cert.is_none());
+        }
+    }
+
     /// A cert self-signed by `key`, with each of `extensions` under the identity extension OID.
     fn cert_with_identity_extensions(
         key: &impl rcgen::SigningKey,
@@ -919,6 +954,7 @@ mod tests {
     #[test]
     fn separate_key_cert_cannot_claim_another_identity() {
         cert_cannot_claim_another_identity(auth::ed25519_keypair);
+        cert_cannot_claim_another_identity(auth::PqKeyPair::ml_dsa_44);
     }
 
     /// Without the extension a cert stands for its own key, which has to be an Ed25519 one.
@@ -1098,6 +1134,48 @@ mod tests {
     #[test]
     fn separate_key_cert_with_an_odd_encoding_is_refused() {
         cert_with_an_odd_encoding_is_refused(&auth::ed25519_keypair(&[5; 32]));
+        cert_with_an_odd_encoding_is_refused(&auth::PqKeyPair::ml_dsa_44(&[5; 32]));
+    }
+
+    /// An ML-DSA key whose cert carries the given bytes in place of its raw public key.
+    struct OddKey(auth::PqKeyPair, Vec<u8>);
+
+    impl rcgen::PublicKeyData for OddKey {
+        fn der_bytes(&self) -> &[u8] {
+            &self.1
+        }
+
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            self.0.algorithm()
+        }
+    }
+
+    impl rcgen::SigningKey for OddKey {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+            self.0.sign(message)
+        }
+    }
+
+    /// aws-lc verifies against a whole SPKI in place of the raw key too, so without the length
+    /// check one key would have more than one `AuthPublicKey`.
+    #[test]
+    fn ml_dsa_44_cert_without_the_raw_key_is_refused() {
+        let node = Node::new(None);
+        let key = || auth::PqKeyPair::ml_dsa_44(&[5; 32]);
+        let raw = key().der_bytes().to_vec();
+        let unsupported = rustls::Error::General("invalid identity: unsupported key scheme".into());
+
+        for public_key in [
+            raw[..raw.len() - 1].to_vec(),
+            key().subject_public_key_info(),
+            [key().subject_public_key_info(), vec![0]].concat(),
+        ] {
+            let cert = endorsed_cert(&node, &OddKey(key(), public_key), false);
+            assert_eq!(
+                check(&node, cert),
+                [Err(unsupported.clone()), Err(unsupported.clone())]
+            );
+        }
     }
 
     /// Allows every key, with one separate key on record for all of them.
