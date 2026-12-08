@@ -458,6 +458,7 @@ const MAINNET_USDB: &str =
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
+//              Add the ML-DSA-65 signature verification native function and enable it on devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -761,6 +762,10 @@ struct FeatureFlags {
     // Enable native functions for group operations.
     #[serde(skip_serializing_if = "is_false")]
     enable_verify_bulletproofs_ristretto255: bool,
+
+    // Enable the native function for ML-DSA-65 signature verification.
+    #[serde(skip_serializing_if = "is_false")]
+    enable_mldsa65_verify: bool,
 
     // Enable nitro attestation.
     #[serde(skip_serializing_if = "is_false")]
@@ -2230,6 +2235,11 @@ pub struct ProtocolConfig {
     // when unset.
     max_bulletproofs_total_bits: Option<u64>,
 
+    // mldsa::mldsa65_verify
+    mldsa_mldsa65_verify_cost_base: Option<u64>,
+    mldsa_mldsa65_verify_msg_cost_per_byte: Option<u64>,
+    mldsa_mldsa65_verify_msg_cost_per_block: Option<u64>,
+
     // hmac::hmac_sha3_256
     hmac_hmac_sha3_256_cost_base: Option<u64>,
     hmac_hmac_sha3_256_input_cost_per_byte: Option<u64>,
@@ -3259,6 +3269,11 @@ impl ProtocolConfig {
             verify_bulletproofs_ristretto255_base_cost: None,
             verify_bulletproofs_ristretto255_cost_per_bit_and_commitment: None,
             max_bulletproofs_total_bits: None,
+
+            // mldsa::mldsa65_verify
+            mldsa_mldsa65_verify_cost_base: None,
+            mldsa_mldsa65_verify_msg_cost_per_byte: None,
+            mldsa_mldsa65_verify_msg_cost_per_block: None,
 
             // zklogin::check_zklogin_id
             check_zklogin_id_cost_base: None,
@@ -5235,7 +5250,14 @@ impl ProtocolConfig {
                 147 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.enable_mldsa65_verify = true;
                     }
+
+                    // ML-DSA-65 verification costs about the same as Ed25519 verification, so
+                    // price it like ed25519_verify. The message is hashed with SHAKE256.
+                    cfg.mldsa_mldsa65_verify_cost_base = Some(1802);
+                    cfg.mldsa_mldsa65_verify_msg_cost_per_byte = Some(2);
+                    cfg.mldsa_mldsa65_verify_msg_cost_per_block = Some(2);
                 }
                 // Use this template when making changes:
                 //
