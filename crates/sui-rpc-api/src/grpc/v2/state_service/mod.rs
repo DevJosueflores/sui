@@ -85,8 +85,7 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<GetCoinInfoRequest>,
     ) -> Result<tonic::Response<GetCoinInfoResponse>, tonic::Status> {
-        let admitted = admitted_floor(&request);
-        get_coin_info::get_coin_info(self, request.into_inner(), admitted)
+        get_coin_info::get_coin_info(self, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -194,8 +193,7 @@ mod tests {
             );
         }
         assert_not_served_here(
-            get_coin_info::get_coin_info(&service, GetCoinInfoRequest::default(), None)
-                .unwrap_err(),
+            get_coin_info::get_coin_info(&service, GetCoinInfoRequest::default()).unwrap_err(),
             no_rpc_indexes,
         );
     }

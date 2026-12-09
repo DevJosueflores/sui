@@ -27,6 +27,7 @@ use tower::Service;
 use super::AdmittedFloor;
 use super::GroupHeight;
 use super::GroupHeights;
+use super::MethodEntry;
 use super::MethodGroup;
 use super::MonotonicReadWait;
 use super::ResponseHeight;
@@ -38,6 +39,7 @@ use crate::reader::NotReadyCause;
 use crate::reader::NotServedHereCause;
 use crate::reader::indexes_disabled;
 use crate::reader::not_ready;
+use crate::response::insert_checkpoint_headers;
 
 /// What the wait layer reads from the node's stores.
 pub(crate) trait MonotonicReadStore: Send + Sync {
@@ -65,8 +67,10 @@ pub(crate) trait MonotonicReadStore: Send + Sync {
 ///
 /// Once the handler returns, each answer to an admitted request (`OK`, `NOT_FOUND`, and
 /// `RESOURCE_EXHAUSTED` from `NameService`) is stamped with its [`ResponseHeight`]'s checkpoint
-/// in `x-sui-checkpoint-height`, and with that checkpoint's epoch and timestamps. Subscriptions
-/// are not stamped: each frame carries its own checkpoint. Refusals carry no height.
+/// in `x-sui-checkpoint-height`, and with that checkpoint's epoch and timestamps. The answer of a
+/// method whose table entry reads live state (`MethodEntry::reads_live_state`) is marked as
+/// reading it when the request is admitted. Subscriptions are not stamped: each frame carries its
+/// own checkpoint. Refusals carry no height.
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
 /// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
@@ -149,24 +153,22 @@ where
         let admission = self.admission.clone();
 
         Box::pin(async move {
-            let mut waited = None;
             let path = request.uri().path();
-            let group = method_entry(path).map(|entry| entry.group);
+            let Some(entry) = method_entry(path) else {
+                return ready_inner.call(request).await;
+            };
             let name_service = path.starts_with(NAME_SERVICE_PREFIX);
-            let admitted = admission.admit(path, request.headers(), &mut waited).await;
-            let mut response = match admitted {
-                Ok(admitted) => {
-                    let response_height = admitted.map(|admitted| {
-                        let response_height = admitted.response.clone();
-                        request.extensions_mut().insert(admitted);
-                        response_height
-                    });
+            let mut waited = None;
+            let mut response = match admission.admit(entry, request.headers(), &mut waited).await {
+                Ok(None) => ready_inner.call(request).await?,
+                Ok(Some(admitted)) => {
+                    let response_height = admitted.response.clone();
+                    request.extensions_mut().insert(admitted);
                     let mut response = ready_inner.call(request).await?;
-                    if let (Some(response_height), Some(group)) = (response_height, group)
-                        && group != MethodGroup::Streams
-                        && is_answer(response.headers(), name_service)
+                    if entry.group != MethodGroup::Streams
+                        && is_answer(response.status(), response.headers(), name_service)
                     {
-                        admission.stamp(group, &response_height, response.headers_mut());
+                        admission.stamp(entry.group, &response_height, response.headers_mut());
                     }
                     response
                 }
@@ -184,10 +186,15 @@ where
 /// answer.
 const NAME_SERVICE_PREFIX: &str = "/sui.rpc.v2.NameService/";
 
-/// Whether the response with `headers` is an answer, which is stamped, rather than a refusal.
-/// A response without `grpc-status` in its headers is `OK` so far: its status follows its
-/// messages, in the trailers, and a stream's error there does not change its stamp.
-fn is_answer(headers: &HeaderMap, name_service: bool) -> bool {
+/// Whether the response with HTTP `status` and `headers` is an answer, which is stamped, rather
+/// than a refusal. Only a gRPC response, with HTTP status `200`, can be an answer: the router's
+/// `404` and `405` and tonic's `415` are not. A gRPC response without `grpc-status` in its headers
+/// is `OK` so far: its status follows its messages, in the trailers, and a stream's error there
+/// does not change its stamp.
+fn is_answer(status: http::StatusCode, headers: &HeaderMap, name_service: bool) -> bool {
+    if status != http::StatusCode::OK {
+        return false;
+    }
     let Some(status) = headers.get("grpc-status") else {
         return true;
     };
@@ -204,18 +211,15 @@ fn is_answer(headers: &HeaderMap, name_service: bool) -> bool {
 }
 
 impl Admission {
-    /// Admits the request for `path` with `headers`, or refuses it. Returns what it admitted the
-    /// request at, `None` for a request that ignores the floor. Sets `waited` to how long it held
-    /// the request, if it did.
+    /// Admits the request for the method with `entry` and `headers`, or refuses it. Returns what
+    /// it admitted the request at, `None` for a request without the header. Sets `waited` to how
+    /// long it held the request, if it did.
     async fn admit(
         &self,
-        path: &str,
+        entry: MethodEntry,
         headers: &HeaderMap,
         waited: &mut Option<Duration>,
     ) -> Result<Option<AdmittedFloor>, RpcError> {
-        let Some(entry) = method_entry(path) else {
-            return Ok(None);
-        };
         let group = entry.group;
         let floor = match min_checkpoint_from_headers(headers) {
             Ok(None) => return Ok(None),
@@ -242,7 +246,7 @@ impl Admission {
         };
         if current >= floor {
             self.count(group, "served_without_wait", "");
-            return Ok(Some(self.admitted(floor, current)));
+            return Ok(Some(self.admitted(entry, floor, current)));
         }
         if floor - current > self.max_lag && !self.stores_within_max_lag(group, floor, current) {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
@@ -262,7 +266,7 @@ impl Admission {
         match after {
             GroupHeight::Ready(height) if height >= floor => {
                 self.count(group, "served_after_wait", "");
-                Ok(Some(self.admitted(floor, height)))
+                Ok(Some(self.admitted(entry, floor, height)))
             }
             GroupHeight::Ready(height) => Err(self.refuse_floor(group, "timed_out", floor, height)),
             GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
@@ -292,13 +296,18 @@ impl Admission {
         within
     }
 
-    /// A request admitted at `floor` when its group's height was `height`, with the History
-    /// height now.
-    fn admitted(&self, floor: u64, height: u64) -> AdmittedFloor {
+    /// A request to the method with `entry`, admitted at `floor` when its group's height was
+    /// `height`, with the History height now. The answer of a method that always reads live state
+    /// is marked as reading it.
+    fn admitted(&self, entry: MethodEntry, floor: u64, height: u64) -> AdmittedFloor {
+        let response = ResponseHeight::new(height);
+        if entry.reads_live_state {
+            response.read_live_state();
+        }
         AdmittedFloor {
             floor,
             history: *self.heights.get(MethodGroup::History).borrow(),
-            response: ResponseHeight::new(height),
+            response,
         }
     }
 
@@ -308,10 +317,6 @@ impl Admission {
     /// state on a node where no checkpoint bounds it, or whose watermark cannot be read, goes
     /// out without a stamp, which claims nothing.
     fn stamp(&self, group: MethodGroup, response_height: &ResponseHeight, headers: &mut HeaderMap) {
-        use sui_rpc::headers::{
-            X_SUI_CHECKPOINT_HEIGHT, X_SUI_EPOCH, X_SUI_TIMESTAMP, X_SUI_TIMESTAMP_MS,
-        };
-
         let stamp = match response_height.checkpoint() {
             Some(checkpoint) => checkpoint,
             None => {
@@ -337,17 +342,7 @@ impl Admission {
                 watermark
             }
         };
-        headers.insert(X_SUI_CHECKPOINT_HEIGHT, stamp.into());
-        if let Some((epoch, timestamp_ms)) = self.store.epoch_and_timestamp_ms(stamp) {
-            headers.insert(X_SUI_EPOCH, epoch.into());
-            headers.insert(X_SUI_TIMESTAMP_MS, timestamp_ms.into());
-            if let Ok(timestamp) = crate::proto::timestamp_ms_to_proto(timestamp_ms)
-                .to_string()
-                .try_into()
-            {
-                headers.insert(X_SUI_TIMESTAMP, timestamp);
-            }
-        }
+        insert_checkpoint_headers(headers, stamp, self.store.epoch_and_timestamp_ms(stamp));
     }
 
     fn refuse_not_ready(&self, group: MethodGroup, cause: NotReadyCause) -> RpcError {
@@ -493,23 +488,18 @@ const LEAD_BUCKETS: &[f64] = &[
 ];
 
 /// A store whose execution watermark and group heights a test sets. Checkpoint N is in epoch
-/// N / 10, at N * 1000 ms. With `live_state_unbounded` set, no checkpoint bounds live state.
+/// N / 10, at N * 1000 ms. While `execution_watermark` is `None`, no checkpoint bounds live state.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestStore {
-    pub execution_watermark: std::sync::atomic::AtomicU64,
-    pub live_state_unbounded: std::sync::atomic::AtomicBool,
+    pub execution_watermark: std::sync::Mutex<Option<u64>>,
     pub group_height_now: std::sync::Mutex<Option<GroupHeight>>,
 }
 
 #[cfg(test)]
 impl MonotonicReadStore for TestStore {
     fn execution_watermark(&self) -> Result<Option<u64>, String> {
-        use std::sync::atomic::Ordering::SeqCst;
-        Ok(
-            (!self.live_state_unbounded.load(SeqCst))
-                .then(|| self.execution_watermark.load(SeqCst)),
-        )
+        Ok(*self.execution_watermark.lock().unwrap())
     }
 
     fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)> {
@@ -524,7 +514,6 @@ impl MonotonicReadStore for TestStore {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
-    use std::sync::atomic::Ordering;
 
     use prometheus::core::Metric as _;
     use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
@@ -544,6 +533,7 @@ mod tests {
     const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
     const LIST_TRANSACTIONS: &str = "/sui.rpc.v2.LedgerService/ListTransactions";
     const LOOKUP_NAME: &str = "/sui.rpc.v2.NameService/LookupName";
+    const VERIFY_SIGNATURE: &str = "/sui.rpc.v2.SignatureVerificationService/VerifySignature";
     const SUBSCRIBE: &str = "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints";
     const EXECUTE: &str = "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction";
     const WAIT: Duration = Duration::from_millis(100);
@@ -803,7 +793,7 @@ mod tests {
     async fn answers_are_stamped_and_refusals_are_not() {
         let heights = &heights(Some(4));
         let store = Arc::new(TestStore::default());
-        store.execution_watermark.store(9, Ordering::SeqCst);
+        *store.execution_watermark.lock().unwrap() = Some(9);
         let respond = |path: &'static str, handler: Handler| {
             respond_with(
                 heights,
@@ -841,7 +831,7 @@ mod tests {
         assert_eq!(response.headers().get(X_SUI_TIMESTAMP_MS).unwrap(), "9000");
 
         // Live state that no checkpoint bounds is answered without a stamp.
-        store.live_state_unbounded.store(true, Ordering::SeqCst);
+        *store.execution_watermark.lock().unwrap() = None;
         let response = respond(GET_CHECKPOINT, |admitted| {
             admitted.response.read_live_state();
             tonic::Code::Ok
@@ -849,11 +839,11 @@ mod tests {
         .await;
         assert!(tonic::Status::from_header_map(response.headers()).is_none());
         assert_eq!(stamp(&response), None);
-        store.live_state_unbounded.store(false, Ordering::SeqCst);
+        *store.execution_watermark.lock().unwrap() = Some(9);
 
-        // An expired name is an answer only from `NameService`.
+        // An expired name is an answer only from `NameService`, which reads live state.
         let response = respond(LOOKUP_NAME, |_| tonic::Code::ResourceExhausted).await;
-        assert_eq!(stamp(&response), Some(4));
+        assert_eq!(stamp(&response), Some(9));
         let response = respond(GET_CHECKPOINT, |_| tonic::Code::ResourceExhausted).await;
         assert_eq!(stamp(&response), None);
 
@@ -894,6 +884,81 @@ mod tests {
         })
         .await;
         assert_eq!(stamp(&response), None);
+    }
+
+    /// The layer marks the answer of a method whose table entry reads live state before the
+    /// handler runs, so the handler reports nothing and its answers, `NOT_FOUND` included, are
+    /// stamped with the execution watermark. Refusals carry no stamp, nor do answers while no
+    /// checkpoint bounds live state.
+    #[tokio::test(start_paused = true)]
+    async fn answers_of_live_methods_are_stamped_with_the_execution_watermark() {
+        let heights = &heights(Some(4));
+        let store = Arc::new(TestStore::default());
+        *store.execution_watermark.lock().unwrap() = Some(9);
+        let respond = |floor: &'static str, handler: Handler| {
+            let store = store.clone();
+            async move {
+                respond_with(
+                    heights,
+                    store,
+                    true,
+                    VERIFY_SIGNATURE,
+                    &[(X_SUI_MIN_CHECKPOINT, floor)],
+                    handler,
+                )
+                .await
+            }
+        };
+
+        let response = respond("3", |admitted| {
+            assert_eq!(admitted.response.checkpoint(), None);
+            tonic::Code::Ok
+        })
+        .await;
+        assert_eq!(stamp(&response), Some(9));
+        assert_eq!(response.headers().get(X_SUI_TIMESTAMP_MS).unwrap(), "9000");
+        let response = respond("3", |_| tonic::Code::NotFound).await;
+        assert_eq!(stamp(&response), Some(9));
+
+        // Refusals from the handler and from the layer.
+        let response = respond("3", |_| tonic::Code::Unavailable).await;
+        assert_eq!(stamp(&response), None);
+        let response = respond("100", |_| tonic::Code::Ok).await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_some());
+        assert_eq!(stamp(&response), None);
+
+        *store.execution_watermark.lock().unwrap() = None;
+        let response = respond("3", |_| tonic::Code::Ok).await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_none());
+        assert_eq!(stamp(&response), None);
+    }
+
+    /// A response whose HTTP status is not `200` is not a gRPC answer, even without
+    /// `grpc-status`: the router's `404` and `405`, tonic's `415`, and a proxy's `429` or `503`.
+    #[tokio::test(start_paused = true)]
+    async fn responses_that_are_not_http_ok_are_not_stamped() {
+        let heights = heights(Some(4));
+        for status in [200, 404, 405, 415, 429, 503] {
+            let layer = MonotonicReadLayer::new(
+                (&heights).into(),
+                Arc::new(TestStore::default()),
+                true,
+                WAIT,
+                1,
+                None,
+            );
+            let service = layer.layer(service_fn(move |_: http::Request<()>| async move {
+                Ok::<_, Infallible>(http::Response::builder().status(status).body(()).unwrap())
+            }));
+            let request = http::Request::builder()
+                .uri(GET_CHECKPOINT)
+                .header(X_SUI_MIN_CHECKPOINT, "3")
+                .body(())
+                .unwrap();
+            let response = service.oneshot(request).await.unwrap();
+            let expected = (status == 200).then_some(4);
+            assert_eq!(stamp(&response), expected, "{status}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -975,33 +1040,42 @@ mod tests {
         let heights = heights(None);
         // Without the header.
         call(&heights, true, GET_CHECKPOINT, &[]).await.unwrap();
-        // Execution, even far behind the floor, and unstamped.
-        let response = respond(&heights, true, EXECUTE, &[(X_SUI_MIN_CHECKPOINT, "1000")]).await;
-        assert!(tonic::Status::from_header_map(response.headers()).is_none());
-        assert_eq!(stamp(&response), None);
-        // Methods outside the table.
-        call(
-            &heights,
-            true,
-            "/grpc.health.v1.Health/Check",
-            &[(X_SUI_MIN_CHECKPOINT, "1000")],
-        )
-        .await
-        .unwrap();
+        // Execution, even far behind the floor or with a malformed header, and unstamped.
+        for floor in ["1000", "latest"] {
+            let response = respond(&heights, true, EXECUTE, &[(X_SUI_MIN_CHECKPOINT, floor)]).await;
+            assert!(tonic::Status::from_header_map(response.headers()).is_none());
+            assert_eq!(stamp(&response), None);
+        }
+        // Methods outside the table, with a malformed or duplicate header too.
+        for headers in [
+            &[(X_SUI_MIN_CHECKPOINT, "1000")][..],
+            &[(X_SUI_MIN_CHECKPOINT, "latest")],
+            &[(X_SUI_MIN_CHECKPOINT, "1"), (X_SUI_MIN_CHECKPOINT, "2")],
+        ] {
+            call(&heights, true, "/grpc.health.v1.Health/Check", headers)
+                .await
+                .unwrap();
+        }
     }
 
+    /// A malformed, empty or repeated header on a method in the table is `INVALID_ARGUMENT`.
     #[tokio::test(start_paused = true)]
     async fn malformed_header_is_invalid_argument() {
         let heights = heights(Some(4));
-        let status = call(
-            &heights,
-            true,
-            GET_CHECKPOINT,
-            &[(X_SUI_MIN_CHECKPOINT, "latest")],
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(status.code, tonic::Code::InvalidArgument as i32);
+        for headers in [
+            &[(X_SUI_MIN_CHECKPOINT, "latest")][..],
+            &[(X_SUI_MIN_CHECKPOINT, "")],
+            &[(X_SUI_MIN_CHECKPOINT, "4"), (X_SUI_MIN_CHECKPOINT, "4")],
+        ] {
+            let status = call(&heights, true, GET_CHECKPOINT, headers)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                status.code,
+                tonic::Code::InvalidArgument as i32,
+                "{headers:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

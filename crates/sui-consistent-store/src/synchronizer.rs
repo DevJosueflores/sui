@@ -918,9 +918,14 @@ mod tests {
         .await
         .expect_err("one member's commit does not finish the checkpoint");
         assert_eq!(
-            *a_committed.wait_for(|c| reached(*c, 5)).await.unwrap(),
+            *tokio::time::timeout(
+                Duration::from_secs(10),
+                a_committed.wait_for(|c| reached(*c, 5)),
+            )
+            .await
+            .expect("the pipeline's own signal follows its commit")
+            .unwrap(),
             Some(5),
-            "the pipeline's own signal follows its commit"
         );
 
         queue

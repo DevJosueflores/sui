@@ -25,10 +25,6 @@ impl SignatureVerificationService for RpcService {
         &self,
         request: tonic::Request<VerifySignatureRequest>,
     ) -> Result<tonic::Response<VerifySignatureResponse>, tonic::Status> {
-        // Verification reads live address-alias and authenticator state.
-        if let Some(admitted) = crate::monotonic_read::admitted_floor(&request) {
-            admitted.response.read_live_state();
-        }
         verify_signature(self, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)

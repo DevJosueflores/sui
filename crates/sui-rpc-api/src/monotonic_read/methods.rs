@@ -49,12 +49,26 @@ pub struct MethodEntry {
     /// The method cannot answer any request without the rpc indexes, so a node without them
     /// refuses its opted-in requests with `NOT_SERVED_HERE` (`no_rpc_indexes`) instead of waiting.
     pub needs_rpc_indexes: bool,
+    /// Every answer of the method reads live state, so the wait layer marks it
+    /// ([`super::ResponseHeight::read_live_state`]) when it admits the request, and the answer is
+    /// stamped with the execution watermark.
+    pub reads_live_state: bool,
 }
 
 const fn entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
     Some(MethodEntry {
         group,
         needs_rpc_indexes,
+        reads_live_state: false,
+    })
+}
+
+/// The entry of a method whose every answer reads live state.
+const fn live_entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
+    Some(MethodEntry {
+        group,
+        needs_rpc_indexes,
+        reads_live_state: true,
     })
 }
 
@@ -87,21 +101,27 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
         "/sui.rpc.v2.LedgerService/GetProtocolConfig",
         entry(Tip, false),
     ),
+    // Packages at their latest versions.
     (
         "/sui.rpc.v2.MovePackageService/GetDatatype",
-        entry(Tip, false),
+        live_entry(Tip, false),
     ),
     (
         "/sui.rpc.v2.MovePackageService/GetFunction",
-        entry(Tip, false),
+        live_entry(Tip, false),
     ),
-    ("/sui.rpc.v2.NameService/LookupName", entry(Tip, false)),
+    // Name records at their latest versions, and expiry against the latest checkpoint.
+    ("/sui.rpc.v2.NameService/LookupName", live_entry(Tip, false)),
     (
         "/sui.rpc.v2.NameService/ReverseLookupName",
-        entry(Tip, false),
+        live_entry(Tip, false),
     ),
-    // The coin registry, then the live `object_by_type` index.
-    ("/sui.rpc.v2.StateService/GetCoinInfo", entry(Tip, true)),
+    // The coin registry, then the live `object_by_type` index, and the metadata and treasury
+    // objects at their latest versions.
+    (
+        "/sui.rpc.v2.StateService/GetCoinInfo",
+        live_entry(Tip, true),
+    ),
     // History
     (
         "/sui.rpc.v2.LedgerService/ListCheckpoints",
@@ -166,12 +186,12 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
     // Simulation
     (
         "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction",
-        entry(Simulation, false),
+        live_entry(Simulation, false),
     ),
-    // Non-ledger
+    // Non-ledger: verification reads live address-alias and authenticator state.
     (
         "/sui.rpc.v2.SignatureVerificationService/VerifySignature",
-        entry(NonLedger, false),
+        live_entry(NonLedger, false),
     ),
     // `ExecuteTransaction` never waits or refuses for the floor: the signed transaction and the
     // validators decide its outcome, not this node's height.

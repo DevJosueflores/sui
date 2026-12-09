@@ -27,8 +27,9 @@ pub use list_package_versions::{
     pages_by_token, unknown_package_response, validate_request,
 };
 
-/// Every handler takes what the wait layer admitted its request at, `None` for a request that
-/// did not opt in to monotonic reads or a server without the wait layer.
+/// Handlers that read at a checkpoint take what the wait layer admitted their request at, `None`
+/// for a request that did not opt in to monotonic reads or a server without the wait layer.
+/// `GetDatatype` and `GetFunction` always read live state, which the wait layer marks itself.
 #[tonic::async_trait]
 impl MovePackageService for RpcService {
     async fn get_package(
@@ -45,8 +46,7 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<GetDatatypeRequest>,
     ) -> Result<tonic::Response<GetDatatypeResponse>, tonic::Status> {
-        let admitted = admitted_floor(&request);
-        get_datatype::get_datatype(self, request.into_inner(), admitted)
+        get_datatype::get_datatype(self, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -55,8 +55,7 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<GetFunctionRequest>,
     ) -> Result<tonic::Response<GetFunctionResponse>, tonic::Status> {
-        let admitted = admitted_floor(&request);
-        get_function::get_function(self, request.into_inner(), admitted)
+        get_function::get_function(self, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }

@@ -11,8 +11,6 @@ use crate::ErrorReason;
 use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
-use crate::monotonic_read::AdmittedFloor;
-use crate::monotonic_read::admitted_floor;
 use sui_rpc::proto::google::rpc::bad_request::FieldViolation;
 use sui_rpc::proto::sui::rpc::v2::LookupNameRequest;
 use sui_rpc::proto::sui::rpc::v2::LookupNameResponse;
@@ -26,8 +24,7 @@ impl NameService for RpcService {
         &self,
         request: tonic::Request<LookupNameRequest>,
     ) -> Result<tonic::Response<LookupNameResponse>, tonic::Status> {
-        let admitted = admitted_floor(&request);
-        lookup_name(self, request.into_inner(), admitted.as_ref())
+        lookup_name(self, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -36,8 +33,7 @@ impl NameService for RpcService {
         &self,
         request: tonic::Request<ReverseLookupNameRequest>,
     ) -> Result<tonic::Response<ReverseLookupNameResponse>, tonic::Status> {
-        let admitted = admitted_floor(&request);
-        reverse_lookup_name(self, request.into_inner(), admitted.as_ref())
+        reverse_lookup_name(self, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -54,15 +50,8 @@ fn name_service_config(service: &RpcService) -> Result<NameServiceConfig> {
     }
 }
 
-/// `admitted` is what the wait layer admitted the request at, if it did. Name records are read
-/// at their latest versions, and expiry is checked against the latest checkpoint, which is live
-/// state.
 #[tracing::instrument(skip(service))]
-fn lookup_name(
-    service: &RpcService,
-    request: LookupNameRequest,
-    admitted: Option<&AdmittedFloor>,
-) -> Result<LookupNameResponse> {
+fn lookup_name(service: &RpcService, request: LookupNameRequest) -> Result<LookupNameResponse> {
     let name_service_config = name_service_config(service)?;
 
     let domain = request
@@ -77,10 +66,6 @@ fn lookup_name(
                 .with_description(format!("invalid domain: {e}"))
                 .with_reason(ErrorReason::FieldInvalid)
         })?;
-
-    if let Some(admitted) = admitted {
-        admitted.response.read_live_state();
-    }
 
     let record_id = name_service_config.record_field_id(&domain);
 
@@ -145,12 +130,10 @@ fn lookup_name(
     }
 }
 
-/// `admitted` is as for [`lookup_name`].
 #[tracing::instrument(skip(service))]
 fn reverse_lookup_name(
     service: &RpcService,
     request: ReverseLookupNameRequest,
-    admitted: Option<&AdmittedFloor>,
 ) -> Result<ReverseLookupNameResponse> {
     let name_service_config = name_service_config(service)?;
 
@@ -166,10 +149,6 @@ fn reverse_lookup_name(
                 .with_description(format!("invalid address: {e}"))
                 .with_reason(ErrorReason::FieldInvalid)
         })?;
-
-    if let Some(admitted) = admitted {
-        admitted.response.read_live_state();
-    }
 
     let reverse_record_id = name_service_config.reverse_record_field_id(address.as_ref());
 
@@ -190,7 +169,7 @@ fn reverse_lookup_name(
 
     let domain_name = domain.to_string();
 
-    let maybe_record = lookup_name(service, LookupNameRequest::new(&domain_name), admitted)?;
+    let maybe_record = lookup_name(service, LookupNameRequest::new(&domain_name))?;
 
     // If looking up the domain returns an empty result, we return an empty result.
     let Some(record) = maybe_record.record else {
@@ -202,38 +181,4 @@ fn reverse_lookup_name(
     }
 
     Ok(ReverseLookupNameResponse::new(record))
-}
-
-#[cfg(test)]
-mod tests {
-    use sui_types::digests::get_mainnet_chain_identifier;
-
-    use super::*;
-    use crate::ledger_history::query_options::admitted_at;
-    use crate::stub_store::StubStore;
-
-    /// Name records are read from live state, so an opted-in answer, `NOT_FOUND` included, is
-    /// stamped with the execution watermark. A request without the header gets the same answer.
-    #[test]
-    fn opted_in_lookups_read_live_state() {
-        let mut service = StubStore::with_checkpoints(StubStore::two_checkpoints()).into_service();
-        service.chain_id = get_mainnet_chain_identifier();
-
-        let lookup = LookupNameRequest::new("example.sui");
-        let admitted = admitted_at(1);
-        let err = lookup_name(&service, lookup.clone(), Some(&admitted)).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
-        assert_eq!(admitted.response.checkpoint(), None);
-        let err = lookup_name(&service, lookup, None).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
-
-        let mut reverse = ReverseLookupNameRequest::default();
-        reverse.address = Some(Address::ZERO.to_string());
-        let admitted = admitted_at(1);
-        let err = reverse_lookup_name(&service, reverse.clone(), Some(&admitted)).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
-        assert_eq!(admitted.response.checkpoint(), None);
-        let err = reverse_lookup_name(&service, reverse, None).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
-    }
 }

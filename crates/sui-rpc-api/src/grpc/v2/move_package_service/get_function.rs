@@ -1,7 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::monotonic_read::AdmittedFloor;
 use crate::{
     ErrorReason, Result, RpcService,
     grpc::v2::move_package_service::{
@@ -13,13 +12,10 @@ use sui_rpc::proto::google::rpc::bad_request::FieldViolation;
 use sui_rpc::proto::sui::rpc::v2::{GetFunctionRequest, GetFunctionResponse};
 use sui_types::move_package::MovePackage;
 
-/// Loads the package at its latest version, which is live state: an opted-in answer is stamped
-/// with the execution watermark.
-#[tracing::instrument(skip(service, admitted))]
+#[tracing::instrument(skip(service))]
 pub fn get_function(
     service: &RpcService,
     request: GetFunctionRequest,
-    admitted: Option<AdmittedFloor>,
 ) -> Result<GetFunctionResponse> {
     let package_id_str = request.package_id.as_ref().ok_or_else(|| {
         FieldViolation::new("package_id")
@@ -39,9 +35,6 @@ pub fn get_function(
             .with_reason(ErrorReason::FieldMissing)
     })?;
 
-    if let Some(admitted) = &admitted {
-        admitted.response.read_live_state();
-    }
     let package = load_package(service, package_id_str)?;
     get_function_response(&package, module_name, function_name)
 }

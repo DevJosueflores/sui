@@ -275,10 +275,7 @@ pub fn simulate_transaction(
         ));
     }
 
-    // Simulation reads live state, so an opted-in answer is stamped with the execution
-    // watermark, which covers Display at the newest versions.
-    let render_context =
-        RenderContext::new(&service.reader, Some(&objects), DisplayReads::latest());
+    let render_context = RenderContext::new(&service.reader, Some(&objects));
     let transaction = if let Some(submask) = read_mask.subtree("transaction") {
         let mut message = ExecutedTransaction::default();
         let transaction = sui_sdk_types::Transaction::try_from(transaction)?;
@@ -323,10 +320,20 @@ pub fn simulate_transaction(
                     .finish(),
             )
             .map(|mask| {
+                // Simulation reads live state, so an opted-in answer is stamped with the
+                // execution watermark, which covers Display at the newest versions.
+                let display_reads = DisplayReads::latest();
                 ObjectSet::default().with_objects(
                     objects
                         .iter()
-                        .map(|o| service.render_object_to_proto(o, &mask, &render_context))
+                        .map(|o| {
+                            service.render_object_to_proto(
+                                o,
+                                &mask,
+                                &render_context,
+                                &display_reads,
+                            )
+                        })
                         .collect(),
                 )
             });

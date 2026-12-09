@@ -60,10 +60,6 @@ impl TransactionExecutionService for RpcService {
             );
         }
         let client_protocol_version = crate::client_protocol_version(request.metadata());
-        // Simulation runs against the node's live state.
-        if let Some(admitted) = crate::monotonic_read::admitted_floor(&request) {
-            admitted.response.read_live_state();
-        }
         let request = request.into_inner();
         tokio::task::spawn_blocking(move || {
             simulate::simulate_transaction(&service, request, client_protocol_version)
@@ -177,9 +173,7 @@ pub async fn execute_transaction(
             objects.insert(o);
         }
 
-        // Execution answers are not stamped by the wait layer.
-        let render_context =
-            RenderContext::new(&service.reader, Some(&objects), DisplayReads::latest());
+        let render_context = RenderContext::new(&service.reader, Some(&objects));
         let events = read_mask
             .subtree(ExecutedTransaction::EVENTS_FIELD)
             .and_then(|mask| {
@@ -203,10 +197,19 @@ pub async fn execute_transaction(
                     .finish(),
             )
             .map(|mask| {
+                // Execution answers are not stamped by the wait layer.
+                let display_reads = DisplayReads::latest();
                 ObjectSet::default().with_objects(
                     objects
                         .iter()
-                        .map(|o| service.render_object_to_proto(o, &mask, &render_context))
+                        .map(|o| {
+                            service.render_object_to_proto(
+                                o,
+                                &mask,
+                                &render_context,
+                                &display_reads,
+                            )
+                        })
                         .collect(),
                 )
             });

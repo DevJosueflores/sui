@@ -8,12 +8,16 @@
 //! The wait layer admits a request at its method group's height, and the handler reports what
 //! else its answer read:
 //!
-//! - Reads bounded by the admitted height leave H at it.
-//! - A read at a checkpoint the request names (`at_checkpoint`, a page token's checkpoint, a
-//!   snapshot) raises H to that checkpoint ([`ResponseHeight::served_at`]).
+//! - Reads bounded by the admitted height leave H at it. Ledger reads at a checkpoint the
+//!   request names (`at_checkpoint`) are among them: they refuse a checkpoint above the
+//!   admitted height.
+//! - A `StateService` read pinned to an index snapshot (`at_checkpoint`, a page token's
+//!   snapshot, or the newest snapshot) raises H to the snapshot's checkpoint
+//!   ([`ResponseHeight::served_at`]).
 //! - A read of live state, which cannot be bounded by a checkpoint, stamps the execution
 //!   watermark, which the wait layer reads after the handler returns
-//!   ([`ResponseHeight::read_live_state`]).
+//!   ([`ResponseHeight::read_live_state`]). The wait layer marks the answers of methods that
+//!   always read live state when it admits their requests.
 //!
 //! The handler shares the state with the wait layer through the request's extensions, so a
 //! handler's error answers (`NOT_FOUND`) are stamped the same way as its `OK` answers.
