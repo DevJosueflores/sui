@@ -24,6 +24,7 @@ use super::chunked_scan::ChunkArgs;
 use super::chunked_scan::ChunkedScan;
 use super::chunked_scan::ScanChunkDone;
 use super::chunked_scan::cancelled;
+use super::chunked_scan::resolve_before_stream;
 use super::chunked_scan::spawn_list_chunk;
 use super::ledger_read::storage_error;
 use crate::ledger_history::object_versions::CheckpointWindow;
@@ -137,15 +138,12 @@ pub(super) async fn list_object_versions(
         .as_ref()
         .map(|admitted| Arc::new(DisplayReads::at_checkpoint(admitted.response.admitted())));
     // Planning runs on a blocking thread; dropping the request cancels it.
-    let planning_cancel = CancellationToken::new();
-    let _planning_cancel_guard = planning_cancel.clone().drop_guard();
-    let listing = spawn_list_chunk(chunk_metrics.clone(), {
+    let listing = resolve_before_stream(chunk_metrics.clone(), {
         let service = service.clone();
         let query = query.clone();
-        move |_| Listing::plan(&service.reader, &query, admitted.as_ref(), &planning_cancel)
+        move |cancel| Listing::plan(&service.reader, &query, admitted.as_ref(), cancel)
     })
-    .await
-    .map_err(storage_error)??;
+    .await?;
     // Tests pause here to prune between planning a listing and reading its first chunk.
     sui_macros::fail_point_async!("list-object-versions-after-plan");
 
