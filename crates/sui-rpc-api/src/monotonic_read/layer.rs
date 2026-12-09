@@ -39,6 +39,7 @@ use crate::reader::NotReadyCause;
 use crate::reader::NotServedHereCause;
 use crate::reader::indexes_disabled;
 use crate::reader::not_ready;
+use crate::reader::not_served_here;
 use crate::response::insert_checkpoint_headers;
 
 /// What the wait layer reads from the node's stores.
@@ -71,6 +72,13 @@ pub(crate) trait MonotonicReadStore: Send + Sync {
 /// method whose table entry reads live state (`MethodEntry::reads_live_state`) is marked as
 /// reading it when the request is admitted. Subscriptions are not stamped: each frame carries its
 /// own checkpoint. Refusals carry no height.
+///
+/// On a node that runs consensus, no checkpoint bounds live state, because the node executes
+/// transactions before any checkpoint certifies them. An answer there that read live state is
+/// replaced with `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`uncertified_live_state`), unless the
+/// request asks for `x-sui-finality-level: executed`, which accepts uncertified data and gets the
+/// answer without a stamp. `SimulateTransaction` is outside finality levels and is answered
+/// without a stamp at any level.
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
 /// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
@@ -158,6 +166,8 @@ where
                 return ready_inner.call(request).await;
             };
             let name_service = path.starts_with(NAME_SERVICE_PREFIX);
+            let accepts_uncertified = entry.group == MethodGroup::Simulation
+                || crate::finality::asks_for_executed(request.headers());
             let mut waited = None;
             let mut response = match admission.admit(entry, request.headers(), &mut waited).await {
                 Ok(None) => ready_inner.call(request).await?,
@@ -167,8 +177,14 @@ where
                     let mut response = ready_inner.call(request).await?;
                     if entry.group != MethodGroup::Streams
                         && is_answer(response.status(), response.headers(), name_service)
+                        && admission.stamp(entry.group, &response_height, response.headers_mut())
+                            == Stamped::LiveStateUnbounded
+                        && !accepts_uncertified
                     {
-                        admission.stamp(entry.group, &response_height, response.headers_mut());
+                        response = tonic::Status::from(
+                            admission.refuse_uncertified_live_state(entry.group),
+                        )
+                        .into_http();
                     }
                     response
                 }
@@ -185,6 +201,16 @@ where
 /// The path prefix of `NameService` methods, whose `RESOURCE_EXHAUSTED` (an expired name) is an
 /// answer.
 const NAME_SERVICE_PREFIX: &str = "/sui.rpc.v2.NameService/";
+
+/// What [`Admission::stamp`] wrote on an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamped {
+    Yes,
+    /// The answer read live state, and no checkpoint bounds this node's live state.
+    LiveStateUnbounded,
+    /// The answer read live state, and the execution watermark could not be read.
+    WatermarkUnreadable,
+}
 
 /// Whether the response with HTTP `status` and `headers` is an answer, which is stamped, rather
 /// than a refusal. Only a gRPC response, with HTTP status `200`, can be an answer: the router's
@@ -314,20 +340,25 @@ impl Admission {
     /// Stamps an answer to a request of `group` with `response_height`'s checkpoint and its
     /// epoch and timestamps: the checkpoint the answer was served at, or, for an answer that read
     /// live state, the execution watermark read now, after the answer. An answer that read live
-    /// state on a node where no checkpoint bounds it, or whose watermark cannot be read, goes
-    /// out without a stamp, which claims nothing.
-    fn stamp(&self, group: MethodGroup, response_height: &ResponseHeight, headers: &mut HeaderMap) {
+    /// state on a node where no checkpoint bounds it, or whose watermark cannot be read, gets no
+    /// stamp, which claims nothing.
+    fn stamp(
+        &self,
+        group: MethodGroup,
+        response_height: &ResponseHeight,
+        headers: &mut HeaderMap,
+    ) -> Stamped {
         let stamp = match response_height.checkpoint() {
             Some(checkpoint) => checkpoint,
             None => {
                 let watermark = match self.store.execution_watermark() {
                     Ok(Some(watermark)) => watermark.max(response_height.served()),
-                    Ok(None) => return,
+                    Ok(None) => return Stamped::LiveStateUnbounded,
                     Err(e) => {
                         tracing::warn!(
                             "failed to read the execution watermark to stamp an answer: {e}"
                         );
-                        return;
+                        return Stamped::WatermarkUnreadable;
                     }
                 };
                 if let Some(metrics) = &self.metrics
@@ -343,6 +374,20 @@ impl Admission {
             }
         };
         insert_checkpoint_headers(headers, stamp, self.store.epoch_and_timestamp_ms(stamp));
+        Stamped::Yes
+    }
+
+    fn refuse_uncertified_live_state(&self, group: MethodGroup) -> RpcError {
+        let cause = NotServedHereCause::UncertifiedLiveState;
+        self.count(group, "not_served_here", cause.as_str());
+        not_served_here(
+            cause,
+            format!(
+                "this node runs consensus, so its live state includes data the network has not \
+                 certified yet; send `{}: executed`, or use a node whose live state is certified",
+                crate::finality::X_SUI_FINALITY_LEVEL,
+            ),
+        )
     }
 
     fn refuse_not_ready(&self, group: MethodGroup, cause: NotReadyCause) -> RpcError {
@@ -536,6 +581,7 @@ mod tests {
     const VERIFY_SIGNATURE: &str = "/sui.rpc.v2.SignatureVerificationService/VerifySignature";
     const SUBSCRIBE: &str = "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints";
     const EXECUTE: &str = "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction";
+    const SIMULATE: &str = "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction";
     const WAIT: Duration = Duration::from_millis(100);
 
     /// The publisher of the heights a test's wait layer reads, with every group at `height`, or
@@ -830,15 +876,40 @@ mod tests {
         assert_eq!(response.headers().get(X_SUI_EPOCH).unwrap(), "0");
         assert_eq!(response.headers().get(X_SUI_TIMESTAMP_MS).unwrap(), "9000");
 
-        // Live state that no checkpoint bounds is answered without a stamp.
+        // Live state that no checkpoint bounds is refused, unless the request accepts executed
+        // data, which is answered without a stamp.
         *store.execution_watermark.lock().unwrap() = None;
-        let response = respond(GET_CHECKPOINT, |admitted| {
+        let live_read = |admitted: &AdmittedFloor| {
             admitted.response.read_live_state();
             tonic::Code::Ok
-        })
+        };
+        let response = respond(GET_CHECKPOINT, live_read).await;
+        let status = tonic::Status::from_header_map(response.headers()).expect("refused");
+        assert_status_not_served_here(
+            &<Status as prost::Message>::decode(status.details()).unwrap(),
+            NotServedHereCause::UncertifiedLiveState,
+        );
+        assert_eq!(stamp(&response), None);
+        let response = respond_with(
+            heights,
+            store.clone(),
+            true,
+            GET_CHECKPOINT,
+            &[
+                (X_SUI_MIN_CHECKPOINT, "3"),
+                (crate::finality::X_SUI_FINALITY_LEVEL, "executed"),
+            ],
+            live_read,
+        )
         .await;
         assert!(tonic::Status::from_header_map(response.headers()).is_none());
         assert_eq!(stamp(&response), None);
+        let response = respond(SIMULATE, live_read).await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_none());
+        assert_eq!(stamp(&response), None);
+        // A read pinned to a checkpoint is stamped as on any node.
+        let response = respond(GET_CHECKPOINT, |_| tonic::Code::Ok).await;
+        assert_eq!(stamp(&response), Some(4));
         *store.execution_watermark.lock().unwrap() = Some(9);
 
         // An expired name is an answer only from `NameService`, which reads live state.
@@ -888,8 +959,8 @@ mod tests {
 
     /// The layer marks the answer of a method whose table entry reads live state before the
     /// handler runs, so the handler reports nothing and its answers, `NOT_FOUND` included, are
-    /// stamped with the execution watermark. Refusals carry no stamp, nor do answers while no
-    /// checkpoint bounds live state.
+    /// stamped with the execution watermark. Refusals carry no stamp, and while no checkpoint
+    /// bounds live state, answers are refused.
     #[tokio::test(start_paused = true)]
     async fn answers_of_live_methods_are_stamped_with_the_execution_watermark() {
         let heights = &heights(Some(4));
@@ -929,7 +1000,7 @@ mod tests {
 
         *store.execution_watermark.lock().unwrap() = None;
         let response = respond("3", |_| tonic::Code::Ok).await;
-        assert!(tonic::Status::from_header_map(response.headers()).is_none());
+        assert!(tonic::Status::from_header_map(response.headers()).is_some());
         assert_eq!(stamp(&response), None);
     }
 
