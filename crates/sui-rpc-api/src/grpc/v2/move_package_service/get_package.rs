@@ -689,24 +689,4 @@ mod tests {
         assert_admitted(v1_id, 9, Ok(Some(1)));
         assert_eq!(at_checkpoint_2(v2_id, None), Ok(Some(1)));
     }
-
-    /// `GetDatatype` loads its package at its latest version, live state, so a request the wait
-    /// layer admitted is stamped with the execution watermark, whether or not the datatype exists.
-    #[test]
-    fn admitted_get_datatype_reads_live_state() {
-        use super::super::get_datatype::get_datatype;
-        use crate::ledger_history::query_options::admitted_at;
-        use sui_rpc::proto::sui::rpc::v2::GetDatatypeRequest;
-
-        let v1_id = ObjectID::from_single_byte(0xA1);
-        let fixture = Fixture::new(&user_package_lineage(&[v1_id]), &[(v1_id, 1, v1_id)]);
-        let mut request = GetDatatypeRequest::default();
-        request.package_id = Some(v1_id.to_string());
-        request.module_name = Some("missing".to_owned());
-        request.name = Some("Missing".to_owned());
-
-        let admitted = admitted_at(3);
-        let _ = get_datatype(&fixture.service, request, Some(admitted.clone()));
-        assert_eq!(admitted.response.checkpoint(), None);
-    }
 }

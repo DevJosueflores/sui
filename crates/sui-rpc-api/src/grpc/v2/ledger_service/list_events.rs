@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Bound;
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::ledger_history::query_options::IntraTxCoordinate;
@@ -41,7 +40,6 @@ use crate::ledger_history::watermark::RangeEnd;
 use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
-use crate::reader::DisplayReads;
 
 use super::bitmap_scan::PendingBitmapBucket;
 use super::chunked_scan::ChunkArgs;
@@ -122,24 +120,20 @@ pub(crate) async fn list_events(
 
     // A request the wait layer admitted resolves its scan before the stream is returned, against
     // the height it was admitted at: every refusal precedes the stream, and the listing holds
-    // nothing newer than its stamp. Its items share one set of Display reads at that height. Any
-    // other request resolves its scan in its first chunk, against the live indexed tip.
+    // nothing newer than its stamp. Any other request resolves its scan in its first chunk,
+    // against the live indexed tip.
     let unfiltered_row_scan_budget = endpoint.max_limit_items as usize;
-    let (initial_state, display_reads) = match admitted {
-        None => (
-            EventScanState::Init {
-                start_checkpoint,
-                end_checkpoint,
-                positions,
-                filter_query,
-            },
-            None,
-        ),
+    let initial_state = match admitted {
+        None => EventScanState::Init {
+            start_checkpoint,
+            end_checkpoint,
+            positions,
+            filter_query,
+        },
         Some(admitted) => {
-            let display_reads = Arc::new(DisplayReads::at_checkpoint(admitted.response.admitted()));
             let service = service.clone();
             let options = options.clone();
-            let state = resolve_before_stream(request_metrics.chunk_metrics(), move |_| {
+            resolve_before_stream(request_metrics.chunk_metrics(), move |_| {
                 let checkpoint_hi_exclusive =
                     admitted_checkpoint_hi_exclusive(&service, &admitted)?;
                 resolve_event_scan(
@@ -153,8 +147,7 @@ pub(crate) async fn list_events(
                     &options,
                 )
             })
-            .await?;
-            (state, Some(display_reads))
+            .await?
         }
     };
 
@@ -172,7 +165,6 @@ pub(crate) async fn list_events(
                     state,
                     read_mask.clone(),
                     options.clone(),
-                    display_reads.clone(),
                     args.scan_budget,
                     chunk_bucket_scan_budget,
                     unfiltered_row_scan_budget,
@@ -260,7 +252,6 @@ fn spawn_event_chunk(
     state: EventScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<Arc<DisplayReads>>,
     scan_budget: usize,
     chunk_scan_budget: usize,
     unfiltered_row_scan_budget: usize,
@@ -274,7 +265,6 @@ fn spawn_event_chunk(
             state,
             read_mask,
             options,
-            display_reads.as_deref(),
             scan_budget,
             chunk_scan_budget,
             unfiltered_row_scan_budget,
@@ -375,7 +365,6 @@ fn next_event_chunk(
     state: EventScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<&DisplayReads>,
     scan_budget: usize,
     chunk_scan_budget: usize,
     unfiltered_row_scan_budget: usize,
@@ -411,7 +400,6 @@ fn next_event_chunk(
                 state,
                 read_mask,
                 options,
-                display_reads,
                 remaining_scan_budget,
                 chunk_scan_budget,
                 unfiltered_row_scan_budget,
@@ -584,7 +572,6 @@ fn next_event_chunk(
         refs,
         &read_mask,
         &options,
-        display_reads,
         entry_checkpoint,
         cancel,
         metrics,
@@ -648,14 +635,11 @@ fn event_frontier_watermark(
     )
 }
 
-/// Render the events `refs` names. Their renders read Display through `display_reads`, which the
-/// stream's items share, or for `None` through reads of the newest versions of each item's own.
 fn render_event_chunk(
     service: &RpcService,
     refs: Vec<EventRef>,
     read_mask: &FieldMaskTree,
     options: &QueryOptions,
-    display_reads: Option<&DisplayReads>,
     entry_checkpoint: u64,
     cancel: &CancellationToken,
     metrics: Option<&ListStreamMetrics>,
@@ -714,10 +698,7 @@ fn render_event_chunk(
                     ),
                 )
             })?;
-        let render_context = match display_reads {
-            Some(display_reads) => RenderContext::shared(&service.reader, None, display_reads),
-            None => RenderContext::empty(&service.reader, DisplayReads::latest()),
-        };
+        let render_context = RenderContext::empty(&service.reader);
         let mut proto_event = service.render_event_to_proto(event, read_mask, &render_context);
         sui_macros::fail_point_if!("corrupt_authenticated_event", || {
             if let Some(bcs) = proto_event.contents.as_mut() {

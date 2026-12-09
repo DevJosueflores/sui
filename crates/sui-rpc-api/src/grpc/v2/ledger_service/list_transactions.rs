@@ -137,10 +137,10 @@ pub(crate) async fn list_transactions(
                 positions,
                 filter_query,
             },
-            None,
+            DisplayReads::latest(),
         ),
         Some(admitted) => {
-            let display_reads = Arc::new(DisplayReads::at_checkpoint(admitted.response.admitted()));
+            let display_reads = DisplayReads::at_checkpoint(admitted.response.admitted());
             let service = service.clone();
             let options = options.clone();
             let state = resolve_before_stream(request_metrics.chunk_metrics(), move |_| {
@@ -157,9 +157,10 @@ pub(crate) async fn list_transactions(
                 )
             })
             .await?;
-            (state, Some(display_reads))
+            (state, display_reads)
         }
     };
+    let display_reads = Arc::new(display_reads);
 
     let chunk_metrics = request_metrics.chunk_metrics();
     Ok(async_stream::try_stream! {
@@ -264,7 +265,7 @@ fn spawn_transaction_chunk(
     state: TransactionScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<Arc<DisplayReads>>,
+    display_reads: Arc<DisplayReads>,
     scan_budget: usize,
     chunk_scan_budget: usize,
     chunk_item_limit: usize,
@@ -278,7 +279,7 @@ fn spawn_transaction_chunk(
             state,
             read_mask,
             options,
-            display_reads.as_deref(),
+            &display_reads,
             render_contents,
             scan_budget,
             chunk_scan_budget,
@@ -371,7 +372,7 @@ fn next_transaction_chunk(
     mut state: TransactionScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<&DisplayReads>,
+    display_reads: &DisplayReads,
     render_contents: bool,
     scan_budget: usize,
     chunk_scan_budget: usize,
@@ -579,13 +580,13 @@ fn transaction_frontier_watermark(
 }
 
 /// Render `rows`. Their Display renders read through `display_reads`, which the stream's items
-/// share, or for `None` through reads of the newest versions of each item's own.
+/// share.
 fn render_transaction_rows(
     service: &RpcService,
     rows: Vec<LedgerTxSeqDigest>,
     read_mask: &FieldMaskTree,
     options: &QueryOptions,
-    display_reads: Option<&DisplayReads>,
+    display_reads: &DisplayReads,
     entry_checkpoint: u64,
     render_contents: bool,
     cancel: &CancellationToken,
@@ -648,10 +649,7 @@ fn render_transaction_rows(
             let (transaction_read, object_set) = transaction_reads_and_objects
                 .next()
                 .expect("transaction reads and object sets match tx_seq rows");
-            let render_context = match display_reads {
-                Some(display_reads) => RenderContext::shared(&service.reader, None, display_reads),
-                None => RenderContext::empty(&service.reader, DisplayReads::latest()),
-            };
+            let render_context = RenderContext::empty(&service.reader);
             let transaction = render_executed_transaction(
                 service,
                 transaction_read,
@@ -659,6 +657,7 @@ fn render_transaction_rows(
                 row.checkpoint_number,
                 read_mask,
                 &render_context,
+                display_reads,
             )?;
             transaction_item_response(watermark, transaction, row.tx_offset, read_mask)
         } else {

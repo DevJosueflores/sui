@@ -884,9 +884,7 @@ fn render_checkpoint_message(
     if let Some(tx_mask) = read_mask.subtree(Checkpoint::TRANSACTIONS_FIELD) {
         // One JSON budget for the whole checkpoint, as in `GetCheckpoint`.
         let mut json_budget = service.config.max_json_move_value_response_size();
-        // Subscriptions render ahead of the indexes and carry no stamp.
-        let render_context =
-            RenderContext::new(&service.reader, Some(object_set), DisplayReads::latest());
+        let render_context = RenderContext::new(&service.reader, Some(object_set));
         for (message, tx) in checkpoint_message
             .transactions_mut()
             .iter_mut()
@@ -956,8 +954,7 @@ fn render_executed_transaction_message(
     // a transaction's events exhaust `max_json_move_value_response_size`, the
     // remaining events have `json` there but not here.
     let mut json_budget = service.config.max_json_move_value_response_size();
-    let render_context =
-        RenderContext::new(&service.reader, Some(object_set), DisplayReads::latest());
+    let render_context = RenderContext::new(&service.reader, Some(object_set));
     service.annotate_checkpoint_transaction(
         &mut message,
         tx,
@@ -976,7 +973,13 @@ fn render_executed_transaction_message(
             ProtoObjectSet::default().with_objects(
                 transaction_objects(tx, object_set)
                     .map(|object| {
-                        service.render_object_to_proto(object, &object_mask, &render_context)
+                        // Subscriptions render ahead of the indexes and carry no stamp.
+                        service.render_object_to_proto(
+                            object,
+                            &object_mask,
+                            &render_context,
+                            &DisplayReads::latest(),
+                        )
                     })
                     .collect(),
             ),
@@ -1016,8 +1019,7 @@ fn render_event_message(
         .as_ref()
         .expect("matched event implies events")
         .data[event_index as usize];
-    let render_context =
-        RenderContext::new(&service.reader, Some(object_set), DisplayReads::latest());
+    let render_context = RenderContext::new(&service.reader, Some(object_set));
     let mut proto_event = service.render_event_to_proto(event, read_mask, &render_context);
     if read_mask.contains(ProtoEvent::CHECKPOINT_FIELD.name) {
         proto_event.checkpoint = Some(checkpoint);

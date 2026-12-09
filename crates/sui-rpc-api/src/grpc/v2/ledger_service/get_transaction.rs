@@ -69,16 +69,15 @@ pub fn get_transaction(
     };
 
     let latest_checkpoint = latest_visible_checkpoint(service, admitted.as_ref())?;
-    let render_context = RenderContext::empty(
-        &service.reader,
-        DisplayReads::for_response(admitted.as_ref()),
-    );
+    let render_context = RenderContext::empty(&service.reader);
+    let display_reads = DisplayReads::for_response(admitted.as_ref());
     let floor_before_reads = service.reader.get_lowest_available_checkpoint()?;
     let (transaction_checkpoint, transaction) = read_transaction(
         service,
         transaction_digest,
         &read_mask,
         &render_context,
+        &display_reads,
         latest_checkpoint,
         floor_before_reads,
     );
@@ -120,10 +119,8 @@ pub fn batch_get_transactions(
     }
 
     let latest_checkpoint = latest_visible_checkpoint(service, admitted.as_ref())?;
-    let render_context = RenderContext::empty(
-        &service.reader,
-        DisplayReads::for_response(admitted.as_ref()),
-    );
+    let render_context = RenderContext::empty(&service.reader);
+    let display_reads = DisplayReads::for_response(admitted.as_ref());
     let floor_before_reads = service.reader.get_lowest_available_checkpoint()?;
     let reads = digests
         .into_iter()
@@ -143,6 +140,7 @@ pub fn batch_get_transactions(
                 digest,
                 &read_mask,
                 &render_context,
+                &display_reads,
                 latest_checkpoint,
                 floor_before_reads,
             )
@@ -178,6 +176,7 @@ fn read_transaction(
     digest: Digest,
     read_mask: &FieldMaskTree,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
     latest_checkpoint: u64,
     floor_before_reads: u64,
 ) -> (Option<u64>, Result<ExecutedTransaction, RpcError>) {
@@ -211,6 +210,7 @@ fn read_transaction(
                 checkpoint,
                 read_mask,
                 render_context,
+                display_reads,
             )
         });
     (Some(checkpoint), transaction)
@@ -237,7 +237,8 @@ fn below_floor_or<T>(
 }
 
 /// Renders historical object and event JSON against the same backing-only package context,
-/// independently of which objects the read mask requests.
+/// independently of which objects the read mask requests. Object Display reads through
+/// `display_reads`.
 pub(crate) fn render_executed_transaction(
     service: &RpcService,
     crate::reader::TransactionRead {
@@ -253,6 +254,7 @@ pub(crate) fn render_executed_transaction(
     checkpoint: u64,
     mask: &FieldMaskTree,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
 ) -> Result<ExecutedTransaction, RpcError> {
     let mut message = ExecutedTransaction::default();
 
@@ -317,7 +319,12 @@ pub(crate) fn render_executed_transaction(
                 objects
                     .iter()
                     .map(|object| {
-                        service.render_object_to_proto(object, &object_mask, render_context)
+                        service.render_object_to_proto(
+                            object,
+                            &object_mask,
+                            render_context,
+                            display_reads,
+                        )
                     })
                     .collect(),
             ),

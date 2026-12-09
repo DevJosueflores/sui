@@ -3,7 +3,6 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt;
@@ -42,7 +41,6 @@ use crate::ledger_history::watermark::ScanTerminal;
 use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
-use crate::reader::DisplayReads;
 
 use super::bitmap_scan::DrainedBitmapHits;
 use super::bitmap_scan::LedgerBitmapKind;
@@ -131,22 +129,18 @@ pub(crate) async fn list_checkpoints(
 
     // A request the wait layer admitted resolves its scan before the stream is returned, against
     // the height it was admitted at: every refusal precedes the stream, and the listing holds
-    // nothing newer than its stamp. Its items share one set of Display reads at that height. Any
-    // other request resolves its scan in its first chunk, against the live indexed tip.
-    let (initial_state, display_reads) = match admitted {
-        None => (
-            CheckpointScanState::Init {
-                start_checkpoint,
-                end_checkpoint,
-                filter_query,
-            },
-            None,
-        ),
+    // nothing newer than its stamp. Any other request resolves its scan in its first chunk,
+    // against the live indexed tip.
+    let initial_state = match admitted {
+        None => CheckpointScanState::Init {
+            start_checkpoint,
+            end_checkpoint,
+            filter_query,
+        },
         Some(admitted) => {
-            let display_reads = Arc::new(DisplayReads::at_checkpoint(admitted.response.admitted()));
             let service = service.clone();
             let options = options.clone();
-            let state = resolve_before_stream(request_metrics.chunk_metrics(), move |cancel| {
+            resolve_before_stream(request_metrics.chunk_metrics(), move |cancel| {
                 let checkpoint_hi_exclusive =
                     admitted_checkpoint_hi_exclusive(&service, &admitted)?;
                 resolve_checkpoint_scan(
@@ -159,8 +153,7 @@ pub(crate) async fn list_checkpoints(
                     cancel,
                 )
             })
-            .await?;
-            (state, Some(display_reads))
+            .await?
         }
     };
 
@@ -177,7 +170,6 @@ pub(crate) async fn list_checkpoints(
                     state,
                     read_mask.clone(),
                     options.clone(),
-                    display_reads.clone(),
                     args.scan_budget,
                     chunk_bucket_scan_budget,
                     args.chunk_item_limit,
@@ -264,7 +256,6 @@ fn spawn_checkpoint_chunk(
     state: CheckpointScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<Arc<DisplayReads>>,
     scan_budget: usize,
     chunk_scan_budget: usize,
     chunk_item_limit: usize,
@@ -278,7 +269,6 @@ fn spawn_checkpoint_chunk(
             state,
             read_mask,
             options,
-            display_reads.as_deref(),
             scan_budget,
             chunk_scan_budget,
             chunk_item_limit,
@@ -417,7 +407,6 @@ fn next_checkpoint_chunk(
     state: CheckpointScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<&DisplayReads>,
     scan_budget: usize,
     chunk_scan_budget: usize,
     chunk_item_limit: usize,
@@ -445,7 +434,6 @@ fn next_checkpoint_chunk(
                 state,
                 read_mask,
                 options,
-                display_reads,
                 scan_budget,
                 chunk_scan_budget,
                 chunk_item_limit,
@@ -467,7 +455,6 @@ fn next_checkpoint_chunk(
             range_end,
             read_mask,
             options,
-            display_reads,
             scan_budget,
             chunk_item_limit,
             cancel,
@@ -494,7 +481,6 @@ fn next_checkpoint_chunk(
             range_end,
             read_mask,
             options,
-            display_reads,
             scan_budget,
             chunk_scan_budget,
             chunk_item_limit,
@@ -511,7 +497,6 @@ fn next_unfiltered_checkpoint_chunk(
     range_end: RangeEnd,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<&DisplayReads>,
     scan_budget: usize,
     chunk_item_limit: usize,
     cancel: &CancellationToken,
@@ -526,15 +511,7 @@ fn next_unfiltered_checkpoint_chunk(
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    let items = render_checkpoint_seqs(
-        &service,
-        seqs,
-        &read_mask,
-        &options,
-        display_reads,
-        cancel,
-        metrics,
-    )?;
+    let items = render_checkpoint_seqs(&service, seqs, &read_mask, &options, cancel, metrics)?;
     let produced = items.len();
     Ok(CheckpointChunkDone {
         items,
@@ -557,7 +534,6 @@ fn next_filtered_checkpoint_chunk(
     range_end: RangeEnd,
     read_mask: FieldMaskTree,
     options: QueryOptions,
-    display_reads: Option<&DisplayReads>,
     scan_budget: usize,
     chunk_scan_budget: usize,
     chunk_item_limit: usize,
@@ -691,15 +667,8 @@ fn next_filtered_checkpoint_chunk(
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    let mut items = render_checkpoint_seqs(
-        &service,
-        cp_seqs,
-        &read_mask,
-        &options,
-        display_reads,
-        cancel,
-        metrics,
-    )?;
+    let mut items =
+        render_checkpoint_seqs(&service, cp_seqs, &read_mask, &options, cancel, metrics)?;
     let produced = items.len();
     if let Some(watermark) = scan_watermark {
         items.push(watermark);
@@ -862,7 +831,6 @@ fn render_checkpoint_seqs(
     seqs: Vec<u64>,
     read_mask: &FieldMaskTree,
     options: &QueryOptions,
-    display_reads: Option<&DisplayReads>,
     cancel: &CancellationToken,
     metrics: Option<&ListStreamMetrics>,
 ) -> Result<Vec<ListCheckpointsResponse>, RpcError> {
@@ -880,7 +848,6 @@ fn render_checkpoint_seqs(
             service,
             cp_seq,
             read_mask,
-            display_reads,
             options.scan_direction(),
             checkpoint_boundary,
         )?;
@@ -892,23 +859,18 @@ fn render_checkpoint_seqs(
     Ok(items)
 }
 
-/// Render checkpoint `cp_seq`. Its Display renders read through `display_reads`, which the
-/// stream's items share, or for `None` through reads of the newest versions of its own.
 fn render_checkpoint_seq(
     service: &RpcService,
     cp_seq: u64,
     read_mask: &FieldMaskTree,
-    display_reads: Option<&DisplayReads>,
     direction: ScanDirection,
     checkpoint_boundary: Option<u64>,
 ) -> Result<ListCheckpointsResponse, RpcError> {
-    let checkpoint_id = Some(CheckpointId::SequenceNumber(cp_seq));
-    let checkpoint = match display_reads {
-        Some(display_reads) => {
-            read_stored_checkpoint(service, checkpoint_id, read_mask, display_reads)
-        }
-        None => read_stored_checkpoint(service, checkpoint_id, read_mask, &DisplayReads::latest()),
-    }?;
+    let checkpoint = read_stored_checkpoint(
+        service,
+        Some(CheckpointId::SequenceNumber(cp_seq)),
+        read_mask,
+    )?;
     let watermark = item_watermark(
         Position::Checkpoints { checkpoint: cp_seq },
         direction,
@@ -1043,17 +1005,10 @@ mod tests {
         )
         .unwrap();
 
-        let listed = render_checkpoint_seq(
-            &service,
-            1,
-            &read_mask,
-            None,
-            ScanDirection::Ascending,
-            None,
-        )
-        .unwrap()
-        .checkpoint
-        .unwrap();
+        let listed = render_checkpoint_seq(&service, 1, &read_mask, ScanDirection::Ascending, None)
+            .unwrap()
+            .checkpoint
+            .unwrap();
 
         let mut request = GetCheckpointRequest::default();
         request.checkpoint_id = Some(CheckpointId::SequenceNumber(1));

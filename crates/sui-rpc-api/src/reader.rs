@@ -681,21 +681,37 @@ impl From<TransactionNotFoundError> for crate::RpcError {
 }
 
 /// The objects one response's Display renders read: each type's Display object, and every object
-/// a template loads. Each object is read once per response while the reads fit in
-/// [`DISPLAY_READS_CACHE_BYTES`], so every render in it sees the same version.
+/// a template loads.
 ///
-/// - [`Self::latest`] reads each object's newest version. A response that reads live state is
-///   stamped with the execution watermark, read after it, which covers them.
-/// - [`Self::at_checkpoint`] reads each object as of the end of a checkpoint: the checkpoint an
+/// - [`Self::latest`] reads each object's newest version each time a render needs it. A response
+///   that reads live state is stamped with the execution watermark, read after it, which covers
+///   them.
+/// - [`Self::at_checkpoint`] and [`Self::for_response`] pin the reads to a checkpoint: the one an
 ///   opted-in response is stamped with, so the stamp covers its Display too. The newest version
 ///   is used when the transaction that wrote it is in a checkpoint at or below it; otherwise the
-///   object's version at the checkpoint comes from the rpc indexes, as `at_checkpoint` reads do.
-///   An object the node cannot read at the checkpoint (no rpc indexes, no object version
-///   history, the indexes below it, or the version pruned) fails the render that needs it, which
-///   carries the reason in its `errors`, and not the request.
+///   object's version comes from the rpc indexes, as `at_checkpoint` reads do. If the indexes
+///   have not reached the pinned checkpoint but have reached the request's floor, the version is
+///   read at the highest checkpoint they have committed, which reflects every checkpoint up to
+///   the floor and nothing newer than the pinned one. The objects of one response can therefore
+///   be read at different checkpoints between the floor and the pinned checkpoint. Pinned reads
+///   read each object once per response while the reads fit in [`DISPLAY_READS_CACHE_BYTES`], so
+///   every render in it sees the same version. An object the node cannot read at the checkpoint
+///   (no rpc indexes, no object version history, the indexes below the floor, or the version
+///   pruned) fails the render that needs it, which carries the reason in its `errors`, and not
+///   the request.
 #[derive(Debug)]
 pub(crate) struct DisplayReads {
-    at_checkpoint: Option<u64>,
+    /// `None` for [`Self::latest`].
+    pinned: Option<PinnedDisplayReads>,
+}
+
+/// The state of [`DisplayReads`] pinned to a checkpoint.
+#[derive(Debug)]
+struct PinnedDisplayReads {
+    checkpoint: u64,
+    /// The floor of the request the reads answer, at most `checkpoint`: the lowest checkpoint the
+    /// reads fall back to while the rpc indexes have not reached `checkpoint`.
+    floor: u64,
     cache: std::sync::Mutex<DisplayReadsCache>,
 }
 
@@ -708,24 +724,34 @@ struct DisplayReadsCache {
 
 impl DisplayReads {
     pub(crate) fn latest() -> Self {
-        Self::new(None)
+        Self { pinned: None }
     }
 
+    /// Reads pinned to `checkpoint`, which the rpc indexes have committed, such as the History
+    /// height a stream was admitted at. The reads never fall back below it.
     pub(crate) fn at_checkpoint(checkpoint: u64) -> Self {
-        Self::new(Some(checkpoint))
+        Self::pinned(checkpoint, checkpoint)
     }
 
     /// The reads of a response to a request the wait layer admitted, or did not (`None`): at
-    /// the checkpoint the response is stamped with, or the newest versions if it reads live
-    /// state or is not stamped. Call it after the handler reports what the response reads.
+    /// the checkpoint the response is stamped with, falling back no lower than the request's
+    /// floor, or the newest versions if it reads live state or is not stamped. Call it after the
+    /// handler reports what the response reads.
     pub(crate) fn for_response(admitted: Option<&crate::monotonic_read::AdmittedFloor>) -> Self {
-        Self::new(admitted.and_then(|admitted| admitted.response.checkpoint()))
+        match admitted.and_then(|admitted| Some((admitted.response.checkpoint()?, admitted.floor)))
+        {
+            Some((checkpoint, floor)) => Self::pinned(checkpoint, floor),
+            None => Self::latest(),
+        }
     }
 
-    fn new(at_checkpoint: Option<u64>) -> Self {
+    fn pinned(checkpoint: u64, floor: u64) -> Self {
         Self {
-            at_checkpoint,
-            cache: Default::default(),
+            pinned: Some(PinnedDisplayReads {
+                checkpoint,
+                floor,
+                cache: Default::default(),
+            }),
         }
     }
 
@@ -735,25 +761,23 @@ impl DisplayReads {
         state: &StateReader,
         id: ObjectID,
     ) -> Result<Option<sui_types::object::Object>, String> {
-        if let Some(read) = self.cache.lock().unwrap().reads.get(&id) {
+        let Some(pinned) = &self.pinned else {
+            return Ok(state.inner().get_object(&id));
+        };
+        if let Some(read) = pinned.cache.lock().unwrap().reads.get(&id) {
             return read.clone();
         }
-        let read = match self.at_checkpoint {
-            None => Ok(state.inner().get_object(&id)),
-            Some(checkpoint) => object_at_checkpoint(state, id, checkpoint).map_err(|e| {
-                format!(
-                    "object {id} cannot be read as of checkpoint {checkpoint} on this node: {}",
-                    e
-                )
-            }),
-        };
+        let checkpoint = pinned.checkpoint;
+        let read = object_at_checkpoint(state, id, checkpoint, pinned.floor).map_err(|e| {
+            format!("object {id} cannot be read as of checkpoint {checkpoint} on this node: {e}")
+        });
         let size = DISPLAY_READ_ENTRY_BYTES
             + match &read {
                 Ok(Some(object)) => object.object_size_for_gas_metering(),
                 Ok(None) => 0,
                 Err(error) => error.len(),
             };
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = pinned.cache.lock().unwrap();
         // A concurrent render may have cached `id` since the lookup above; its read is the one
         // every other render of this response has seen.
         if let Some(cached) = cache.reads.get(&id) {
@@ -767,19 +791,18 @@ impl DisplayReads {
     }
 }
 
-/// How many bytes one [`DisplayReads`] keeps: [`DISPLAY_READ_ENTRY_BYTES`] per object, plus the
-/// object's
+/// How many bytes one pinned [`DisplayReads`] keeps: [`DISPLAY_READ_ENTRY_BYTES`] per object,
+/// plus the object's
 /// [`Object::object_size_for_gas_metering`](sui_types::object::Object::object_size_for_gas_metering)
 /// or the error's length. One stream shares the reads of a checkpoint and can render any number
 /// of items, and one response can load any number of objects through its templates. Past the
 /// budget, an object that is not kept is read again each time a render needs it.
 ///
-/// A read of [`DisplayReads::at_checkpoint`] made again never returns a different version, but
-/// it can fail where the first read succeeded: the node has pruned the checkpoint since, or the
-/// node keeps no object version history and the object has changed since. A read of
-/// [`DisplayReads::latest`] made again can return a newer version than an earlier render of the
-/// same response saw. The objects kept before the budget ran out are rendered at one version
-/// throughout the response.
+/// A pinned read made again can fail where the first read succeeded: the node has pruned the
+/// checkpoint since, or the node keeps no object version history and the object has changed
+/// since. A read that fell back below the pinned checkpoint can, made again, return a version
+/// the rpc indexes committed since, still no newer than the pinned checkpoint. The objects kept
+/// before the budget ran out are rendered at one version throughout the response.
 const DISPLAY_READS_CACHE_BYTES: usize = 16 << 20;
 
 /// The bytes one entry of [`DisplayReads`] costs before its object or error: its key and its
@@ -787,19 +810,30 @@ const DISPLAY_READS_CACHE_BYTES: usize = 16 << 20;
 const DISPLAY_READ_ENTRY_BYTES: usize = std::mem::size_of::<ObjectID>()
     + std::mem::size_of::<Result<Option<sui_types::object::Object>, String>>();
 
-/// Object `id` as of the end of `checkpoint`, for [`DisplayReads::at_checkpoint`].
+/// Object `id` as of the end of `checkpoint`, for pinned [`DisplayReads`] of a request whose
+/// floor is `floor`.
+///
+/// A request of a method group whose height can exceed the highest checkpoint every rpc index
+/// has committed (GetTransaction, GetCheckpoint and exact-version GetObject wait on min(A, B))
+/// is stamped above what the indexes can answer. If the indexes have reached `floor`, the
+/// version they record at their highest checkpoint is read instead, which reflects every
+/// checkpoint up to `floor` and nothing newer than `checkpoint`.
 fn object_at_checkpoint(
     state: &StateReader,
     id: ObjectID,
     checkpoint: u64,
+    floor: u64,
 ) -> Result<Option<sui_types::object::Object>, crate::RpcError> {
     let reader = state.inner();
     let newest = match reader.get_object(&id) {
         Some(object) => ObjectOrTombstone::Object(object),
         None => match reader.get_latest_object_or_tombstone(&id)? {
-            // No version at all: the object never existed, or its removal was pruned, which
-            // happens only below every checkpoint this node answers for.
-            None => return Ok(None),
+            // No version at all: the object never existed, or its removal was pruned. The lower
+            // bound, read after the store, tells whether that removal can be above `checkpoint`.
+            None => {
+                state.at_checkpoint_lower_bound()?.check(checkpoint)?;
+                return Ok(None);
+            }
             Some(newest) => newest,
         },
     };
@@ -812,15 +846,24 @@ fn object_at_checkpoint(
         newest => newest,
     };
     let upper_bound = state.at_checkpoint_upper_bound()?;
-    let version = state.get_object_version_at_checkpoint(id, checkpoint, &upper_bound)?;
+    let highest_indexed = upper_bound.highest_indexed();
+    let indexed_checkpoint = if (floor..checkpoint).contains(&highest_indexed) {
+        highest_indexed
+    } else {
+        checkpoint
+    };
+    let version = state.get_object_version_at_checkpoint(id, indexed_checkpoint, &upper_bound)?;
     let object = if reader.retains_object_version_history() {
         // A version the index names that the store does not hold as a live object is the
-        // deletion or wrap it records: the lower bound below keeps every version at `checkpoint`.
+        // deletion or wrap it records: the lower bound below keeps every version at
+        // `indexed_checkpoint`.
         Ok(version.and_then(|version| reader.get_object_by_key(&id, version)))
     } else {
         object_from_newest_entry(version, newest)
     };
-    state.at_checkpoint_lower_bound()?.check(checkpoint)?;
+    state
+        .at_checkpoint_lower_bound()?
+        .check(indexed_checkpoint)?;
     object
 }
 
@@ -852,10 +895,12 @@ fn object_from_newest_entry(
 /// Whether `transaction` is in a checkpoint at or below `checkpoint`. A transaction with no
 /// checkpoint recorded is either one this node has executed in its current epoch, whose
 /// checkpoint it has not finished executing (the epoch records the transaction before any of its
-/// outputs is visible), so it is not; or one from an earlier epoch whose record was pruned, below
-/// every checkpoint this node answers for. The record is read again in the second case, so a
-/// transaction finalized in the last checkpoint of an epoch that ended between the reads is
-/// placed by its checkpoint. A store that cannot tell answers `false`.
+/// outputs is visible), so it is not; or one from an earlier epoch whose record was pruned. The
+/// record is read again in the second case, so a transaction finalized in the last checkpoint of
+/// an epoch that ended between the reads is placed by its checkpoint. A pruned record belongs to
+/// a checkpoint below the lowest available checkpoint, which pruning raises in the same write as
+/// it deletes the record; read after the record, it places the transaction at or below
+/// `checkpoint` only if it is at most `checkpoint + 1`. A store that cannot tell answers `false`.
 pub(crate) fn written_at_or_before(
     reader: &dyn RpcStateReader,
     transaction: &TransactionDigest,
@@ -865,9 +910,12 @@ pub(crate) fn written_at_or_before(
         return written <= checkpoint;
     }
     match reader.executed_in_current_epoch(transaction) {
-        Some((_, false)) => reader
-            .get_transaction_checkpoint(transaction)
-            .is_none_or(|written| written <= checkpoint),
+        Some((_, false)) => match reader.get_transaction_checkpoint(transaction) {
+            Some(written) => written <= checkpoint,
+            None => reader
+                .get_lowest_available_checkpoint()
+                .is_ok_and(|lowest_available| lowest_available <= checkpoint.saturating_add(1)),
+        },
         Some((_, true)) | None => false,
     }
 }
@@ -1016,7 +1064,8 @@ pub(crate) mod tests {
     /// A transaction placed by its recorded checkpoint, one whose record was pruned in an
     /// earlier epoch, and one executing now in the current epoch: its outputs are visible before
     /// its effects and its checkpoint record are written, so a version it wrote is visible at no
-    /// checkpoint yet.
+    /// checkpoint yet. A pruned record places its transaction only at or above the checkpoint
+    /// just below the lowest available one.
     #[test]
     fn written_at_or_before_tells_a_transaction_in_flight_from_a_pruned_one() {
         use sui_types::storage::ReadStore;
@@ -1037,6 +1086,11 @@ pub(crate) mod tests {
         // Its effects are absent as well, as between writing its outputs and its effects.
         assert!(store.get_transaction_effects(&in_flight).is_none());
         assert!(!written_at_or_before(&store, &in_flight, u64::MAX));
+
+        store.lowest_available_checkpoint = 5;
+        assert!(!written_at_or_before(&store, &pruned, 3));
+        assert!(written_at_or_before(&store, &pruned, 4));
+        store.lowest_available_checkpoint = 0;
 
         // A store that cannot tell places neither.
         store.current_epoch = None;
@@ -1084,6 +1138,96 @@ pub(crate) mod tests {
                 .unwrap()
                 .version(),
             mutated_in_1.version()
+        );
+    }
+
+    /// An object with no version at all reads as absent only at a checkpoint whose object state
+    /// is intact: below it, its removal may have been pruned.
+    #[test]
+    fn display_reads_of_an_object_with_no_version_check_the_pruning_floor() {
+        use crate::ledger_history::query_options::assert_below_serving_floor_error;
+
+        let store = crate::stub_store::StubStore {
+            lowest_available_checkpoint: 5,
+            ..crate::stub_store::StubStore::new()
+        };
+        let state = StateReader::new(Arc::new(store));
+        let never_existed = ObjectID::from_single_byte(0xEE);
+
+        assert_eq!(
+            DisplayReads::at_checkpoint(4)
+                .object(&state, never_existed)
+                .unwrap(),
+            None
+        );
+        let error = DisplayReads::at_checkpoint(3)
+            .object(&state, never_existed)
+            .unwrap_err();
+        assert!(error.contains("as of checkpoint 3"), "{error}");
+        assert_below_serving_floor_error(
+            object_at_checkpoint(&state, never_existed, 3, 3).unwrap_err(),
+            4,
+        );
+    }
+
+    /// A response stamped above the highest checkpoint every rpc index has committed reads an
+    /// object the indexes must place at that highest checkpoint, if it is at or above the
+    /// request's floor, and refuses the read otherwise.
+    #[test]
+    fn display_reads_above_the_indexes_fall_back_to_them_down_to_the_floor() {
+        use crate::ledger_history::query_options::assert_above_latest_available_error;
+        use sui_rpc_store::schema::{object_version_by_checkpoint, objects};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, schema) = sui_consistent_store::Db::open::<sui_rpc_store::RpcStoreSchema>(
+            dir.path(),
+            sui_consistent_store::DbOptions::default(),
+        )
+        .unwrap();
+        let id = ObjectID::from_single_byte(0x42);
+        let version = |version| {
+            sui_types::object::Object::with_id_owner_version_for_testing(
+                id,
+                SequenceNumber::from_u64(version),
+                sui_types::object::Owner::Immutable,
+            )
+        };
+        // Version 1 written in checkpoint 3, version 2 in checkpoint 8; neither transaction is
+        // recorded, so only the index places them.
+        let mut batch = db.batch();
+        for (checkpoint, object) in [(3, version(1)), (8, version(2))] {
+            let key = objects::Key {
+                id,
+                version: object.version(),
+            };
+            batch
+                .put(&schema.objects, &key, &objects::store(&object))
+                .unwrap();
+            let (key, value) =
+                object_version_by_checkpoint::store(id, checkpoint, object.version());
+            batch
+                .put(&schema.object_version_by_checkpoint, &key, &value)
+                .unwrap();
+        }
+        batch.commit().unwrap();
+        commit_every_pipeline(&db, 5);
+        let state = StateReader::new(Arc::new(sui_rpc_store::RpcStoreReader::new(
+            db.clone(),
+            Arc::new(schema),
+        )));
+
+        let read = |checkpoint, floor| object_at_checkpoint(&state, id, checkpoint, floor);
+        assert_eq!(read(7, 4).unwrap().unwrap().version().value(), 1);
+        assert_eq!(read(7, 5).unwrap().unwrap().version().value(), 1);
+        assert_above_latest_available_error(read(7, 6).unwrap_err(), "at_checkpoint", 7, 6);
+        assert_eq!(
+            DisplayReads::pinned(7, 4)
+                .object(&state, id)
+                .unwrap()
+                .unwrap()
+                .version()
+                .value(),
+            1
         );
     }
 

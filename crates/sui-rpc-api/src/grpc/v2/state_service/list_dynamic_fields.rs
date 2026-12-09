@@ -158,10 +158,8 @@ pub fn list_dynamic_fields(
     } else {
         Vec::new()
     };
-    let render_context = RenderContext::empty(
-        &service.reader,
-        DisplayReads::for_response(admitted.as_ref()),
-    );
+    let render_context = RenderContext::empty(&service.reader);
+    let display_reads = DisplayReads::for_response(admitted.as_ref());
     let mut size_bytes = 0;
     let mut hit_limit = false;
     let mut last_key: Option<DynamicFieldKey> = None;
@@ -172,7 +170,14 @@ pub fn list_dynamic_fields(
         .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
     {
         let dynamic_field = if let Some(pinned) = &pinned {
-            get_dynamic_field_pinned(service, pinned, &entry, &read_mask, &render_context)?
+            get_dynamic_field_pinned(
+                service,
+                pinned,
+                &entry,
+                &read_mask,
+                &render_context,
+                &display_reads,
+            )?
         } else {
             let Some(dynamic_field) = get_dynamic_field_current(
                 service,
@@ -180,6 +185,7 @@ pub fn list_dynamic_fields(
                 &entry.field_id,
                 &read_mask,
                 &render_context,
+                &display_reads,
             ) else {
                 continue;
             };
@@ -270,6 +276,7 @@ fn get_dynamic_field_pinned(
     entry: &DynamicFieldEntry,
     read_mask: &FieldMaskTree,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
 ) -> Result<DynamicField> {
     let mut message = DynamicField::default();
 
@@ -295,6 +302,7 @@ fn get_dynamic_field_pinned(
             read_mask,
             &mut message,
             render_context,
+            display_reads,
         )?;
     }
 
@@ -307,6 +315,7 @@ fn get_dynamic_field_current(
     field_id: &ObjectID,
     read_mask: &FieldMaskTree,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
 ) -> Option<DynamicField> {
     let mut message = DynamicField::default();
 
@@ -330,6 +339,7 @@ fn get_dynamic_field_current(
             read_mask,
             &mut message,
             render_context,
+            display_reads,
         ) {
             tracing::warn!("error loading dynamic object: {e}");
             return None;
@@ -360,10 +370,17 @@ fn load_dynamic_field_pinned(
     read_mask: &FieldMaskTree,
     message: &mut DynamicField,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
 ) -> Result<()> {
-    let Some(child_id) =
-        populate_field_object(service, field_object, read_mask, message, render_context)
-            .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
+    let Some(child_id) = populate_field_object(
+        service,
+        field_object,
+        read_mask,
+        message,
+        render_context,
+        display_reads,
+    )
+    .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
     else {
         return Ok(());
     };
@@ -416,6 +433,7 @@ fn load_dynamic_field_pinned(
                 &child_object,
                 &submask,
                 render_context,
+                display_reads,
             ));
         }
     }
@@ -428,9 +446,16 @@ fn load_dynamic_field_current(
     read_mask: &FieldMaskTree,
     message: &mut DynamicField,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
 ) -> Result<(), anyhow::Error> {
-    let Some(child_id) =
-        populate_field_object(service, field_object, read_mask, message, render_context)?
+    let Some(child_id) = populate_field_object(
+        service,
+        field_object,
+        read_mask,
+        message,
+        render_context,
+        display_reads,
+    )?
     else {
         return Ok(());
     };
@@ -443,7 +468,14 @@ fn load_dynamic_field_current(
             .inner()
             .get_object(&child_id)
             .ok_or_else(|| anyhow::anyhow!("missing dynamic object {child_id}"))?;
-        populate_child_object(service, &child_object, read_mask, message, render_context)?;
+        populate_child_object(
+            service,
+            &child_object,
+            read_mask,
+            message,
+            render_context,
+            display_reads,
+        )?;
     }
 
     Ok(())
@@ -457,6 +489,7 @@ fn populate_field_object(
     read_mask: &FieldMaskTree,
     message: &mut DynamicField,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
 ) -> Result<Option<ObjectID>, anyhow::Error> {
     use sui_types::dynamic_field::DynamicFieldType;
     use sui_types::dynamic_field::visitor as DFV;
@@ -516,6 +549,7 @@ fn populate_field_object(
             field_object,
             &submask,
             render_context,
+            display_reads,
         ));
     }
 
@@ -541,6 +575,7 @@ fn populate_child_object(
     read_mask: &FieldMaskTree,
     message: &mut DynamicField,
     render_context: &RenderContext,
+    display_reads: &DisplayReads,
 ) -> Result<(), anyhow::Error> {
     let type_tag = sui_types::TypeTag::from(
         child_object
@@ -556,6 +591,7 @@ fn populate_child_object(
             child_object,
             &submask,
             render_context,
+            display_reads,
         ));
     }
     Ok(())

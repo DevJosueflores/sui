@@ -134,9 +134,10 @@ pub(super) async fn list_object_versions(
         .map(|metrics| metrics.stream_metrics(METHOD, RESOLUTION));
     // A request the wait layer admitted lists nothing newer than the height it was admitted at,
     // and its items share one set of Display reads at that height.
-    let display_reads = admitted
-        .as_ref()
-        .map(|admitted| Arc::new(DisplayReads::at_checkpoint(admitted.response.admitted())));
+    let display_reads = Arc::new(match &admitted {
+        Some(admitted) => DisplayReads::at_checkpoint(admitted.response.admitted()),
+        None => DisplayReads::latest(),
+    });
     // Planning runs on a blocking thread; dropping the request cancels it.
     let listing = resolve_before_stream(chunk_metrics.clone(), {
         let service = service.clone();
@@ -519,13 +520,13 @@ impl CutShort {
 
 /// The items of the listing whose first chunk reads `initial_state`, rendered, in listing order,
 /// up to the query's limit. Their Display renders read through `display_reads`, which the
-/// listing's items share, or for `None` through reads of the newest versions of each chunk's own.
+/// listing's items share.
 /// Once they end, `cut_short` receives where pruning cut the listing short, if it did.
 fn list_items(
     service: RpcService,
     query: ObjectVersionsQuery,
     initial_state: Option<ObjectVersionScanState>,
-    display_reads: Option<Arc<DisplayReads>>,
+    display_reads: Arc<DisplayReads>,
     chunk_max: usize,
     chunk_metrics: Option<ListStreamMetrics>,
     cut_short: tokio::sync::oneshot::Sender<Option<CutShort>>,
@@ -541,7 +542,7 @@ fn list_items(
                     next_object_version_chunk(
                         &service,
                         &query,
-                        display_reads.as_deref(),
+                        &display_reads,
                         state,
                         args,
                     )
@@ -579,17 +580,14 @@ type ObjectVersionChunkDone =
 fn next_object_version_chunk(
     service: &RpcService,
     query: &ObjectVersionsQuery,
-    display_reads: Option<&DisplayReads>,
+    display_reads: &DisplayReads,
     state: ObjectVersionScanState,
     args: ChunkArgs,
 ) -> Result<ObjectVersionChunkDone> {
     let reader = &service.reader;
     let limit = args.chunk_item_limit;
     let cancel = &args.cancel;
-    let render_context = match display_reads {
-        Some(display_reads) => RenderContext::shared(reader, None, display_reads),
-        None => RenderContext::empty(reader, DisplayReads::latest()),
-    };
+    let render_context = RenderContext::empty(reader);
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
@@ -623,7 +621,12 @@ fn next_object_version_chunk(
         }
         let item = match item {
             ObjectOrTombstone::Object(object) => ObjectVersionItem::Live {
-                object: service.render_object_to_proto(&object, &query.read_mask, &render_context),
+                object: service.render_object_to_proto(
+                    &object,
+                    &query.read_mask,
+                    &render_context,
+                    display_reads,
+                ),
                 version: object.version(),
             },
             ObjectOrTombstone::Tombstone((_, version, digest)) => {
