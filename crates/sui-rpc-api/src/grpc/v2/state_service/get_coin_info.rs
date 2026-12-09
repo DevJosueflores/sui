@@ -319,7 +319,7 @@ fn get_treasury_cap_info(
 mod tests {
     use super::*;
     use crate::grpc::v2::state_service::test_support::TestStateStore;
-    use crate::grpc::v2::state_service::test_support::admitted_at;
+    use crate::ledger_history::query_options::admitted_at;
 
     /// Coin info is read from live state, so an opted-in answer, `NOT_FOUND` included, is
     /// stamped with the execution watermark. A request without the header gets the same answer.

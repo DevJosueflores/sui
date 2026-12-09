@@ -413,6 +413,7 @@ pub fn protocol_config_from_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger_history::query_options::admitted_at;
     use sui_protocol_config::Chain;
     use sui_protocol_config::ProtocolVersion;
 
@@ -480,14 +481,6 @@ mod tests {
 
             // `attributes` holds exactly the settings with a value.
             assert!(message.attributes.keys().eq(settings.keys()));
-        }
-    }
-
-    fn admitted_at(height: u64) -> crate::monotonic_read::AdmittedFloor {
-        crate::monotonic_read::AdmittedFloor {
-            floor: height,
-            history: crate::monotonic_read::GroupHeight::Ready(height),
-            response: crate::monotonic_read::ResponseHeight::new(height),
         }
     }
 

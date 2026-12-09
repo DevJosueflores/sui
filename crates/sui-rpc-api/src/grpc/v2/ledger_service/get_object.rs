@@ -11,6 +11,7 @@ use crate::RpcService;
 use crate::error::ObjectNotFoundError;
 use crate::grpc::v2::render::RenderContext;
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::ledger_history::query_options::request_upper_bound;
 use crate::monotonic_read::AdmittedFloor;
 use crate::monotonic_read::GroupHeight;
 use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
@@ -257,11 +258,13 @@ pub fn batch_get_objects(
 ///
 /// - An item that reads live state ([`ObjectSelector::reads_live_state`]) makes the whole
 ///   response read live state, so it is stamped with the execution watermark.
-/// - `at_checkpoint` is bounded by H as well as by the rpc indexes
-///   ([`at_checkpoint_upper_bound_for`]), so an item never serves data above H.
+/// - `at_checkpoint` is bounded by H as well as by the rpc indexes ([`request_upper_bound`]), so
+///   an item never serves data above H.
 /// - An exact `version` without `at_checkpoint` written by a transaction in a checkpoint above
 ///   H, or in no checkpoint yet, is `NOT_FOUND` ([`visible_through`]), also in a response that
 ///   reads live state.
+/// - The `NOT_FOUND` of an exact `version` without `at_checkpoint` describes no deletion or wrap
+///   ([`removal_to_describe`]).
 /// - Display renders read the objects at the stamp ([`DisplayReads::for_response`]).
 fn read_objects(
     service: &RpcService,
@@ -310,7 +313,10 @@ fn read_objects(
 /// of its items, and load what the reads check:
 ///
 /// - If some item sets `at_checkpoint`, the upper bound the reads at a checkpoint check
-///   (`StateReader::at_checkpoint_upper_bound`), which needs the rpc indexes' history.
+///   ([`request_upper_bound`]), which needs the rpc indexes' history. For a request the wait
+///   layer admitted at H, it is at most H: an `at_checkpoint` above H is refused
+///   (`OUT_OF_RANGE`, `ABOVE_LATEST_AVAILABLE`), and a `max_version` read with `at_checkpoint`
+///   selects among the versions written up to H.
 /// - Otherwise, a `max_version` item needs the rpc indexes' history
 ///   (`StateReader::require_rpc_index_history`): on a pruned node its read checks the version
 ///   it finds against them.
@@ -325,30 +331,12 @@ fn load_at_checkpoint_upper_bound(
         requests.iter().any(|(_, selector)| predicate(selector))
     };
     if any(|selector| selector.at_checkpoint().is_some()) {
-        let indexed = service.reader.at_checkpoint_upper_bound()?;
-        return Ok(Some(at_checkpoint_upper_bound_for(indexed, admitted)));
+        return request_upper_bound(&service.reader, admitted).map(Some);
     }
     if any(|selector| matches!(selector, ObjectSelector::MaxVersion { .. })) {
         service.reader.require_rpc_index_history()?;
     }
     Ok(None)
-}
-
-/// The upper bound of a request's `at_checkpoint` reads: `indexed`, the checkpoint every rpc
-/// index has committed, capped at the height the wait layer admitted the request at, if it did.
-/// A request admitted at H is stamped with H, so an `at_checkpoint` above H is refused
-/// (`OUT_OF_RANGE`, `ABOVE_LATEST_AVAILABLE`), and a `max_version` read with `at_checkpoint`
-/// selects among the versions written up to H.
-fn at_checkpoint_upper_bound_for(
-    indexed: AtCheckpointUpperBound,
-    admitted: Option<&AdmittedFloor>,
-) -> AtCheckpointUpperBound {
-    match admitted {
-        Some(admitted) => {
-            AtCheckpointUpperBound::new(indexed.highest_indexed().min(admitted.response.admitted()))
-        }
-        None => indexed,
-    }
 }
 
 /// Whether an exact `version` read without `at_checkpoint` may answer with `object` for a
@@ -614,7 +602,8 @@ enum ObjectRead {
 /// Read one object. `upper_bound` is set whenever some item of the request sets `at_checkpoint`;
 /// the reader checks it before any read at the checkpoint, so a
 /// checkpoint above it fails the read whatever the object's state. A read that resolves to a
-/// deletion or wrap answers `NotFound`, describing the removal if [`read_object`] finds it.
+/// deletion or wrap answers `NotFound`, describing the removal if [`read_object`] finds it and
+/// [`removal_to_describe`] keeps it.
 /// `Ok(None)` if a `version` or `max_version` read found the version it needs missing, and no
 /// removal there that it can answer with (see [`ObjectRead::Missing`]);
 /// [`resolve_missing_versions`] answers it after the reads. An exact `version` without
@@ -636,9 +625,9 @@ fn get_object_impl(
     // decides from its newest entry, live or a tombstone: the compactor keeps that entry, so the
     // answer does not change as compaction proceeds. A version above that entry has not been
     // written yet and is `NotFound`, as on any node; an object with no entry at all is `NotFound`
-    // too. A deletion or wrap at exactly that version is `NotFound` with the removal described.
-    // Any older version is refused (`OutOfRange`, `VERSION_NOT_RETAINED`) even while it is still
-    // stored.
+    // too. A deletion or wrap at exactly that version is `NotFound`, with the removal described
+    // as `removal_to_describe` allows. Any older version is refused (`OutOfRange`,
+    // `VERSION_NOT_RETAINED`) even while it is still stored.
     if let ObjectSelector::Version {
         version,
         at_checkpoint: None,
@@ -667,7 +656,8 @@ fn get_object_impl(
             Some(ObjectOrTombstone::Tombstone(tombstone @ (_, removed_at, _)))
                 if removed_at.value() == version =>
             {
-                let removal = tombstone_removal(tombstone);
+                let removal =
+                    removal_to_describe(selector, tombstone_removal(tombstone), admitted_height);
                 Err(not_found_describing(selector.not_found(object_id), removal).into())
             }
             Some(_) => Err(refusal),
@@ -715,10 +705,33 @@ fn get_object_impl(
             render_context,
         ))),
         ObjectRead::NotFound(removal) => {
+            let removal = removal_to_describe(selector, removal, admitted_height);
             Err(not_found_describing(selector.not_found(object_id), removal).into())
         }
         ObjectRead::Missing => Ok(None),
     }
+}
+
+/// The removal a `NOT_FOUND` answer to `selector` describes: `removal`, the deletion or wrap the
+/// read found, except for an exact `version` read without `at_checkpoint` in a request the wait
+/// layer admitted (`admitted_height` is set). A tombstone does not record the transaction that
+/// deleted or wrapped the object, so such a read cannot tell whether the removal is in a
+/// checkpoint at or below the admitted height, and a removal above it would put data newer than
+/// the stamp in the answer. Every other read selects its version as of an `at_checkpoint`
+/// bounded by the admitted height, or reads live state.
+fn removal_to_describe(
+    selector: ObjectSelector,
+    removal: Option<ObjectRemoval>,
+    admitted_height: Option<u64>,
+) -> Option<ObjectRemoval> {
+    let exact_version_without_checkpoint = matches!(
+        selector,
+        ObjectSelector::Version {
+            at_checkpoint: None,
+            ..
+        }
+    );
+    removal.filter(|_| admitted_height.is_none() || !exact_version_without_checkpoint)
 }
 
 /// An exact `version` read without `at_checkpoint` whose read of the live object found the
@@ -2234,7 +2247,7 @@ mod version_without_history_tests {
 
     /// A store without object version history holding `live` versions of one object and its
     /// tombstone at `removed_at`, and that object's id.
-    fn store_with_removal(live: &[u64], removed_at: u64) -> (RpcService, Address) {
+    fn store_with_removal(live: &[u64], removed_at: u64) -> (StubStore, Address) {
         let id = ObjectID::new([1; ObjectID::LENGTH]);
         let owner = Owner::AddressOwner(SuiAddress::ZERO);
         let objects = live
@@ -2247,7 +2260,7 @@ mod version_without_history_tests {
                 )
             })
             .collect();
-        let service = StubStore {
+        let store = StubStore {
             objects,
             tombstones: vec![(
                 id,
@@ -2256,9 +2269,8 @@ mod version_without_history_tests {
             )],
             retains_object_version_history: false,
             ..StubStore::new()
-        }
-        .into_service();
-        (service, id.into())
+        };
+        (store, id.into())
     }
 
     /// The `removedVersion` of `status`'s `OBJECT_REMOVED` detail, which must be `NOT_FOUND`.
@@ -2399,7 +2411,8 @@ mod version_without_history_tests {
     /// refused, through GetObject and BatchGetObjects alike.
     #[test]
     fn without_history_a_removed_object_is_answered_from_its_tombstone() {
-        let (service, id) = store_with_removal(&[1, 2], 3);
+        let (store, id) = store_with_removal(&[1, 2], 3);
+        let service = store.into_service();
 
         let status = get_object(&service, request(id, Some(3)), None)
             .unwrap_err()
@@ -2446,11 +2459,39 @@ mod version_without_history_tests {
             "{response:?}"
         );
     }
+
+    /// An exact `version` read of the version that wrapped the object answers `NotFound` without
+    /// the removal described for a request the wait layer admitted, since the tombstone does not
+    /// tell which checkpoint the removal is in, and with it for a request without the header.
+    /// Nodes with and without object version history answer alike.
+    #[test]
+    fn admitted_exact_version_read_of_a_removal_does_not_describe_it() {
+        use crate::ledger_history::query_options::admitted_at;
+
+        let (store, id) = store_with_removal(&[1, 2], 3);
+        let with_history = StubStore {
+            objects: store.objects.clone(),
+            tombstones: store.tombstones.clone(),
+            ..StubStore::new()
+        };
+        for service in [store.into_service(), with_history.into_service()] {
+            let status = get_object(&service, request(id, Some(3)), Some(admitted_at(1)))
+                .unwrap_err()
+                .into_status_proto();
+            assert_eq!(removed_version(&status), None, "{status:?}");
+
+            let status = get_object(&service, request(id, Some(3)), None)
+                .unwrap_err()
+                .into_status_proto();
+            assert_eq!(removed_version(&status).as_deref(), Some("3"), "{status:?}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod admitted_floor_tests {
     use super::*;
+    use crate::ledger_history::query_options::admitted_at;
     use crate::monotonic_read::assert_floor_not_reached;
     use crate::reader::NotReadyCause;
     use crate::reader::assert_refusal;
@@ -2459,14 +2500,6 @@ mod admitted_floor_tests {
     use sui_rpc::proto::sui::rpc::v2::get_object_result;
     use sui_types::effects::TransactionEffectsAPI;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
-
-    fn admitted_at(height: u64) -> AdmittedFloor {
-        AdmittedFloor {
-            floor: height,
-            history: GroupHeight::Ready(height),
-            response: crate::monotonic_read::ResponseHeight::new(height),
-        }
-    }
 
     fn request(object_id: Address, version: Option<u64>) -> GetObjectRequest {
         let mut request = GetObjectRequest::default();
@@ -2586,27 +2619,6 @@ mod admitted_floor_tests {
         let response = get_object(&service, request(id, None), Some(admitted.clone())).unwrap();
         assert_eq!(response.object.unwrap().version, Some(mutated));
         assert_eq!(admitted.response.checkpoint(), None);
-    }
-
-    /// An opted-in request's `at_checkpoint` is bounded by its admitted height as well as by the
-    /// indexes: above it, the refusal names the first checkpoint above the admitted height. A
-    /// request without the header is bounded by the indexes alone.
-    #[test]
-    fn at_checkpoint_above_the_admitted_height_is_refused() {
-        use crate::ledger_history::query_options::assert_above_latest_available_error;
-
-        let indexed = AtCheckpointUpperBound::new(10);
-        let admitted = admitted_at(5);
-        let bound = at_checkpoint_upper_bound_for(indexed, Some(&admitted));
-        bound.check(5).unwrap();
-        assert_above_latest_available_error(bound.check(6).unwrap_err(), "at_checkpoint", 6, 6);
-        assert_eq!(admitted.response.checkpoint(), Some(5));
-
-        let below_indexes = at_checkpoint_upper_bound_for(indexed, Some(&admitted_at(12)));
-        assert_eq!(below_indexes.highest_indexed(), 10);
-        at_checkpoint_upper_bound_for(indexed, None)
-            .check(10)
-            .unwrap();
     }
 
     /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer refuses the request as the

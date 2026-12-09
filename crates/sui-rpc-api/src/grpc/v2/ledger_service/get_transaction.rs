@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::ledger_read::latest_visible_checkpoint;
 use super::object_set::fetch_transaction_object_set;
 use crate::ErrorReason;
 use crate::RpcError;
@@ -165,26 +166,6 @@ pub fn batch_get_transactions(
         .collect();
 
     Ok(BatchGetTransactionsResponse::new(transactions))
-}
-
-/// The highest checkpoint whose transactions a request reads: the height the wait layer admitted
-/// the request at, if it did, and otherwise the node's latest executed checkpoint. A transaction
-/// and the object versions it read and wrote are fixed once its checkpoint is, so an answer from
-/// a checkpoint at or below the admitted height keeps the admitted stamp.
-fn latest_visible_checkpoint(
-    service: &RpcService,
-    admitted: Option<&AdmittedFloor>,
-) -> Result<u64, RpcError> {
-    Ok(match admitted {
-        Some(admitted) => admitted.response.admitted(),
-        None => {
-            service
-                .reader
-                .inner()
-                .get_latest_checkpoint()?
-                .sequence_number
-        }
-    })
 }
 
 /// Reads and renders transaction `digest`. Returns the checkpoint the transaction is in, when
@@ -352,9 +333,8 @@ mod tests {
     use sui_types::full_checkpoint_content::Checkpoint;
 
     use super::*;
+    use crate::ledger_history::query_options::admitted_at;
     use crate::ledger_history::query_options::assert_below_serving_floor_error;
-    use crate::monotonic_read::GroupHeight;
-    use crate::monotonic_read::ResponseHeight;
     use crate::reader::assert_version_not_retained;
     use crate::stub_store::StubStore;
 
@@ -524,11 +504,7 @@ mod tests {
         let checkpoints = StubStore::two_checkpoints();
         let [first, second] = digests(&checkpoints).try_into().unwrap();
         let service = StubStore::with_checkpoints(checkpoints).into_service();
-        let admitted = AdmittedFloor {
-            floor: 0,
-            history: GroupHeight::Ready(0),
-            response: ResponseHeight::new(0),
-        };
+        let admitted = admitted_at(0);
 
         let error = get_transaction(&service, request(&second, "digest"), Some(admitted.clone()))
             .unwrap_err();

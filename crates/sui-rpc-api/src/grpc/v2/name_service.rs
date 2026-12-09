@@ -209,17 +209,8 @@ mod tests {
     use sui_types::digests::get_mainnet_chain_identifier;
 
     use super::*;
-    use crate::monotonic_read::GroupHeight;
-    use crate::monotonic_read::ResponseHeight;
+    use crate::ledger_history::query_options::admitted_at;
     use crate::stub_store::StubStore;
-
-    fn admitted_at(height: u64) -> AdmittedFloor {
-        AdmittedFloor {
-            floor: height,
-            history: GroupHeight::Ready(height),
-            response: ResponseHeight::new(height),
-        }
-    }
 
     /// Name records are read from live state, so an opted-in answer, `NOT_FOUND` included, is
     /// stamped with the execution watermark. A request without the header gets the same answer.

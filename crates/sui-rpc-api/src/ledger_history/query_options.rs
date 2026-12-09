@@ -1471,7 +1471,7 @@ pub(crate) fn assert_above_latest_available_error(
     );
 }
 
-/// What the wait layer admits a History request at when the History height is `height`.
+/// What the wait layer admits a request at when its method group's height is `height`.
 #[cfg(test)]
 pub(crate) fn admitted_at(height: u64) -> AdmittedFloor {
     AdmittedFloor {
@@ -4489,5 +4489,30 @@ mod tests {
         let (resolved, window) = resolve_event_in_window((None, None), &options).unwrap();
         assert_eq!(resolved.end_cursor_public_position(&options), edge_point);
         assert_eq!(resolved.end_resume_position(&window, &options), edge_point);
+    }
+
+    /// An opted-in request's checkpoint-pinned reads are bounded by its admitted height as well
+    /// as by the indexes: above it, the refusal names the first checkpoint above the admitted
+    /// height, and an admitted height above the indexes leaves their bound. A request without
+    /// the header is bounded by the indexes alone.
+    #[test]
+    fn request_upper_bound_is_capped_at_the_admitted_height() {
+        use crate::reader::tests::{commit_every_pipeline, rpc_store_state_reader};
+
+        let (_dir, db, reader) = rpc_store_state_reader();
+        commit_every_pipeline(&db, 10);
+
+        let admitted = admitted_at(5);
+        let bound = request_upper_bound(&reader, Some(&admitted)).unwrap();
+        bound.check(5).unwrap();
+        assert_above_latest_available_error(bound.check(6).unwrap_err(), "at_checkpoint", 6, 6);
+        assert_eq!(admitted.response.checkpoint(), Some(5));
+
+        let below_indexes = request_upper_bound(&reader, Some(&admitted_at(12))).unwrap();
+        assert_eq!(below_indexes.highest_indexed(), 10);
+        request_upper_bound(&reader, None)
+            .unwrap()
+            .check(10)
+            .unwrap();
     }
 }

@@ -215,9 +215,9 @@ mod tests {
 
     use super::*;
     use crate::grpc::v2::state_service::test_support::TestStateStore;
-    use crate::grpc::v2::state_service::test_support::admitted_at;
     use crate::grpc::v2::state_service::test_support::struct_tag;
     use crate::grpc::v2::state_service::test_support::test_address;
+    use crate::ledger_history::query_options::admitted_at;
     use crate::ledger_history::query_options::assert_above_latest_available_error;
     use crate::ledger_history::query_options::assert_below_serving_floor_error;
     use crate::reader::NotServedHereCause;

@@ -45,8 +45,7 @@ pub fn get_service_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monotonic_read::GroupHeight;
-    use crate::monotonic_read::ResponseHeight;
+    use crate::ledger_history::query_options::admitted_at;
     use crate::stub_store::StubStore;
 
     /// A request admitted at checkpoint 0 reports checkpoint 0 as the latest one while the node
@@ -55,11 +54,7 @@ mod tests {
     #[test]
     fn latest_checkpoint_is_the_admitted_height() {
         let service = StubStore::with_checkpoints(StubStore::two_checkpoints()).into_service();
-        let admitted = AdmittedFloor {
-            floor: 0,
-            history: GroupHeight::Ready(0),
-            response: ResponseHeight::new(0),
-        };
+        let admitted = admitted_at(0);
 
         let info = get_service_info(&service, Some(admitted.clone())).unwrap();
         assert_eq!(info.checkpoint_height, Some(0));

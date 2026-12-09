@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::ledger_read::latest_visible_checkpoint;
 use super::object_set::mask_requests_object_set;
 use super::object_set::missing_object_version_error;
 use crate::ErrorReason;
@@ -70,8 +71,9 @@ pub(crate) fn read_stored_checkpoint(
 }
 
 /// [`read_stored_checkpoint`] for a request the wait layer admitted at height H, if it did
-/// (`admitted`): the latest checkpoint is H, and a checkpoint above H is `NotFound`, as one above
-/// the node's latest executed checkpoint is for any request.
+/// (`admitted`): the latest checkpoint is H, so a request that names no checkpoint reads H, and a
+/// checkpoint above H is `NotFound`, as one above the node's latest executed checkpoint is for
+/// any request.
 fn read_visible_checkpoint(
     service: &RpcService,
     checkpoint_id: Option<CheckpointId>,
@@ -79,6 +81,9 @@ fn read_visible_checkpoint(
     admitted: Option<&AdmittedFloor>,
     display_reads: &DisplayReads,
 ) -> Result<Checkpoint, RpcError> {
+    let checkpoint_id = checkpoint_id.or_else(|| {
+        admitted.map(|admitted| CheckpointId::SequenceNumber(admitted.response.admitted()))
+    });
     // The floor never falls, so a checkpoint below it before the reads is refused without
     // reading its contents. That check is only a shortcut: the one that counts reads the floor
     // again after the reads, because pruning can delete the checkpoint or the data it needs while
@@ -106,8 +111,7 @@ fn read_visible_checkpoint(
     checkpoint
 }
 
-/// Reads the checkpoint `checkpoint_id` names (the latest one if none: the admitted height for
-/// a request the wait layer admitted). Returns the checkpoint's
+/// Reads the checkpoint `checkpoint_id` names (the latest one if none). Returns the checkpoint's
 /// sequence number when it is known, from the request or from the summary found by digest, with
 /// the read's result. A checkpoint below `floor_before_reads` is refused as pruned without reading
 /// its contents; the caller checks the floor again after the reads. A lookup by digest that finds
@@ -147,23 +151,9 @@ fn read_checkpoint(
                 None => return (None, Err(CheckpointNotFoundError::digest(digest).into())),
             }
         }
-        _ => match admitted {
-            Some(admitted) => {
-                let height = admitted.response.admitted();
-                match store.get_checkpoint_by_sequence_number(height) {
-                    Some(summary) => summary,
-                    None => {
-                        return (
-                            Some(height),
-                            Err(CheckpointNotFoundError::sequence_number(height).into()),
-                        );
-                    }
-                }
-            }
-            None => match store.get_latest_checkpoint() {
-                Ok(summary) => summary,
-                Err(error) => return (None, Err(error.into())),
-            },
+        _ => match store.get_latest_checkpoint() {
+            Ok(summary) => summary,
+            Err(error) => return (None, Err(error.into())),
         },
     };
     let sequence_number = verified_summary.data().sequence_number;
@@ -200,16 +190,7 @@ fn render_checkpoint(
     let sequence_number = summary.sequence_number;
     let timestamp_ms = summary.timestamp_ms;
 
-    let latest_checkpoint = match admitted {
-        Some(admitted) => admitted.response.admitted(),
-        None => {
-            service
-                .reader
-                .inner()
-                .get_latest_checkpoint()?
-                .sequence_number
-        }
-    };
+    let latest_checkpoint = latest_visible_checkpoint(service, admitted)?;
     if sequence_number > latest_checkpoint {
         return Err(CheckpointNotFoundError::sequence_number(sequence_number).into());
     }
@@ -323,9 +304,8 @@ fn render_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger_history::query_options::admitted_at;
     use crate::ledger_history::query_options::assert_below_serving_floor_error;
-    use crate::monotonic_read::GroupHeight;
-    use crate::monotonic_read::ResponseHeight;
     use crate::reader::assert_version_not_retained;
     use crate::stub_store::StubStore;
 
@@ -343,14 +323,6 @@ mod tests {
 
     fn code(error: RpcError) -> i32 {
         error.into_status_proto().code
-    }
-
-    fn admitted_at(height: u64) -> AdmittedFloor {
-        AdmittedFloor {
-            floor: height,
-            history: GroupHeight::Ready(height),
-            response: ResponseHeight::new(height),
-        }
     }
 
     /// A stored checkpoint below the floor is refused as pruned, by sequence number and by

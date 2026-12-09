@@ -464,12 +464,12 @@ mod tests {
 
     use super::*;
     use crate::grpc::v2::state_service::test_support::TestStateStore;
-    use crate::grpc::v2::state_service::test_support::admitted_at;
     use crate::grpc::v2::state_service::test_support::dummy_struct_bytes;
     use crate::grpc::v2::state_service::test_support::make_struct_object;
     use crate::grpc::v2::state_service::test_support::struct_tag;
     use crate::grpc::v2::state_service::test_support::test_address;
     use crate::grpc::v2::state_service::test_support::test_object_id;
+    use crate::ledger_history::query_options::admitted_at;
     use crate::reader::assert_refusal;
 
     fn type_filter(object_type: &str, negated: bool) -> ObjectFilter {

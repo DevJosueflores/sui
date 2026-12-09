@@ -45,6 +45,27 @@ pub(super) fn admitted_checkpoint_hi_exclusive(
     Ok(checkpoint_hi_exclusive(service)?.min(admitted.response.admitted().saturating_add(1)))
 }
 
+/// The highest checkpoint a point read answers from: the height the wait layer admitted the
+/// request at, if it did, and otherwise the node's latest executed checkpoint. A checkpoint
+/// above it, or a transaction in one, is `NotFound`. A checkpoint and its transactions, with the
+/// object versions they read and wrote, are fixed once the checkpoint is, so an answer from a
+/// checkpoint at or below the admitted height keeps the admitted stamp.
+pub(super) fn latest_visible_checkpoint(
+    service: &RpcService,
+    admitted: Option<&AdmittedFloor>,
+) -> Result<u64, RpcError> {
+    Ok(match admitted {
+        Some(admitted) => admitted.response.admitted(),
+        None => {
+            service
+                .reader
+                .inner()
+                .get_latest_checkpoint()?
+                .sequence_number
+        }
+    })
+}
+
 pub(super) fn checkpoint_to_tx_boundary(
     service: &RpcService,
     checkpoint: CheckpointSequenceNumber,

@@ -74,9 +74,6 @@ use sui_types::storage::error::Result as StorageResult;
 use sui_types::transaction::VerifiedTransaction;
 
 use crate::RpcService;
-use crate::monotonic_read::AdmittedFloor;
-use crate::monotonic_read::GroupHeight;
-use crate::monotonic_read::ResponseHeight;
 
 /// Real `sui-rpc-store` (with configurable RocksDB snapshot window) paired with an in-memory
 /// versioned object store and a minimal `0x2` Move package for `FieldVisitor` layout decoding.
@@ -657,13 +654,4 @@ pub(super) fn dummy_struct_bytes(id: ObjectID, payload: u64) -> Vec<u8> {
     bcs.extend_from_slice(id.as_ref());
     bcs.extend_from_slice(&payload.to_le_bytes());
     bcs
-}
-
-/// What the wait layer admits a request at when its method group's height is `height`.
-pub(super) fn admitted_at(height: u64) -> AdmittedFloor {
-    AdmittedFloor {
-        floor: height,
-        history: GroupHeight::Ready(height),
-        response: ResponseHeight::new(height),
-    }
 }
