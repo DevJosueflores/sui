@@ -3,7 +3,7 @@
 
 use crate::RequestSummary;
 use crate::RpcService;
-use crate::monotonic_read::AdmittedFloor;
+use crate::monotonic_read::admitted_floor;
 
 use sui_rpc::proto::sui::rpc::v2::BatchGetObjectsRequest;
 use sui_rpc::proto::sui::rpc::v2::BatchGetObjectsResponse;
@@ -55,18 +55,15 @@ pub use get_object::validate_get_object_requests;
 
 pub(crate) use stream::serve_list_stream;
 
-/// What the wait layer admitted `request` at, if it did (see [`AdmittedFloor`]).
-fn admitted_floor<T>(request: &tonic::Request<T>) -> Option<AdmittedFloor> {
-    request.extensions().get::<AdmittedFloor>().copied()
-}
-
+/// Every handler takes what the wait layer admitted its request at, `None` for a request that
+/// did not opt in to monotonic reads or a server without the wait layer.
 #[tonic::async_trait]
 impl LedgerService for RpcService {
     async fn get_service_info(
         &self,
-        _request: tonic::Request<GetServiceInfoRequest>,
+        request: tonic::Request<GetServiceInfoRequest>,
     ) -> Result<tonic::Response<GetServiceInfoResponse>, tonic::Status> {
-        get_service_info::get_service_info(self)
+        get_service_info::get_service_info(self, admitted_floor(&request))
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -75,8 +72,8 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetObjectRequest>,
     ) -> Result<tonic::Response<GetObjectResponse>, tonic::Status> {
-        let admitted_floor = admitted_floor(&request);
-        get_object::get_object(self, request.into_inner(), admitted_floor)
+        let admitted = admitted_floor(&request);
+        get_object::get_object(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -87,9 +84,9 @@ impl LedgerService for RpcService {
     ) -> Result<tonic::Response<BatchGetObjectsResponse>, tonic::Status> {
         let summary = RequestSummary::batch(request.get_ref().requests.len());
         let service = self.clone();
-        let admitted_floor = admitted_floor(&request);
+        let admitted = admitted_floor(&request);
         tokio::task::spawn_blocking(move || {
-            get_object::batch_get_objects(&service, request.into_inner(), admitted_floor)
+            get_object::batch_get_objects(&service, request.into_inner(), admitted)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("batch_get_objects task failed: {e}")))?
@@ -101,12 +98,13 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<ListObjectVersionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListObjectVersionsResponse>>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let request = request.into_inner();
         let summary = RequestSummary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_object_versions",
             self.config.ledger_history().list_object_versions().timeout,
-            list_object_versions::list_object_versions(self.clone(), request),
+            list_object_versions::list_object_versions(self.clone(), request, admitted),
         )
         .await
         .map(|response| summary.attach(response))
@@ -116,7 +114,8 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetTransactionRequest>,
     ) -> Result<tonic::Response<GetTransactionResponse>, tonic::Status> {
-        get_transaction::get_transaction(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_transaction::get_transaction(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -127,8 +126,9 @@ impl LedgerService for RpcService {
     ) -> Result<tonic::Response<BatchGetTransactionsResponse>, tonic::Status> {
         let summary = RequestSummary::batch(request.get_ref().digests.len());
         let service = self.clone();
+        let admitted = admitted_floor(&request);
         tokio::task::spawn_blocking(move || {
-            get_transaction::batch_get_transactions(&service, request.into_inner())
+            get_transaction::batch_get_transactions(&service, request.into_inner(), admitted)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("batch_get_transactions task failed: {e}")))?
@@ -141,7 +141,8 @@ impl LedgerService for RpcService {
         request: tonic::Request<GetCheckpointRequest>,
     ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
         let summary = RequestSummary::get_checkpoint(request.get_ref());
-        get_checkpoint::get_checkpoint(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_checkpoint::get_checkpoint(self, request.into_inner(), admitted)
             .map(|response| summary.attach(tonic::Response::new(response)))
             .map_err(Into::into)
     }
@@ -150,7 +151,8 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetEpochRequest>,
     ) -> Result<tonic::Response<GetEpochResponse>, tonic::Status> {
-        get_epoch::get_epoch(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_epoch::get_epoch(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -159,7 +161,8 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetProtocolConfigRequest>,
     ) -> Result<tonic::Response<GetProtocolConfigResponse>, tonic::Status> {
-        get_protocol_config::get_protocol_config(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_protocol_config::get_protocol_config(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -168,12 +171,13 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<ListCheckpointsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListCheckpointsResponse>>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let request = request.into_inner();
         let summary = RequestSummary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_checkpoints",
             self.config.ledger_history().list_checkpoints().timeout,
-            list_checkpoints::list_checkpoints(self.clone(), request),
+            list_checkpoints::list_checkpoints(self.clone(), request, admitted),
         )
         .await
         .map(|response| summary.attach(response))
@@ -183,12 +187,13 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<ListTransactionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListTransactionsResponse>>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let request = request.into_inner();
         let summary = RequestSummary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_transactions",
             self.config.ledger_history().list_transactions().timeout,
-            list_transactions::list_transactions(self.clone(), request),
+            list_transactions::list_transactions(self.clone(), request, admitted),
         )
         .await
         .map(|response| summary.attach(response))
@@ -198,12 +203,13 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<ListEventsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListEventsResponse>>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let request = request.into_inner();
         let summary = RequestSummary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_events",
             self.config.ledger_history().list_events().timeout,
-            list_events::list_events(self.clone(), request),
+            list_events::list_events(self.clone(), request, admitted),
         )
         .await
         .map(|response| summary.attach(response))

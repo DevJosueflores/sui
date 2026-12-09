@@ -1,7 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The wait layer: admits or refuses each opted-in request before its handler runs.
+//! The wait layer: admits or refuses each opted-in request before its handler runs, and stamps
+//! each answer once the handler returns.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -26,6 +27,7 @@ use super::GroupHeight;
 use super::GroupHeights;
 use super::MethodGroup;
 use super::MonotonicReadWait;
+use super::ResponseHeight;
 use super::floor_not_reached;
 use super::method_entry;
 use super::min_checkpoint_from_headers;
@@ -35,14 +37,33 @@ use crate::reader::NotServedHereCause;
 use crate::reader::indexes_disabled;
 use crate::reader::not_ready;
 
+/// What the wait layer reads from the node's stores.
+pub(crate) trait MonotonicReadStore: Send + Sync {
+    /// The execution watermark (see
+    /// [`sui_types::storage::RpcStateReader::get_execution_watermark`]).
+    fn execution_watermark(&self) -> Result<u64, String>;
+
+    /// The epoch and timestamp, in milliseconds, of `checkpoint`, if this node holds its summary.
+    fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)>;
+
+    /// `group`'s height computed from the stores now, as the heights task would publish it.
+    /// `None` for a group the stores do not give (Streams), or if the read fails.
+    fn group_height_now(&self, group: MethodGroup) -> Option<GroupHeight>;
+}
+
 /// Holds each opted-in request until the height of its method's group reaches the request's
 /// floor, and refuses it when the group is not ready, the height is more than `max_lag` below
 /// the floor, or the height does not reach the floor within the wait. Requests without the
 /// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
 /// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
 /// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). An opted-in request it admits reaches the
-/// handler with its floor and the History height in `AdmittedFloor`. The response to a request
-/// it held carries how long in [`MonotonicReadWait`].
+/// handler with its floor, the History height and its [`ResponseHeight`] in `AdmittedFloor`.
+/// The response to a request it held carries how long in [`MonotonicReadWait`].
+///
+/// Once the handler returns, each answer to an admitted request (`OK`, `NOT_FOUND`, and
+/// `RESOURCE_EXHAUSTED` from `NameService`) is stamped with its [`ResponseHeight`]'s checkpoint
+/// in `x-sui-checkpoint-height`, and with that checkpoint's epoch and timestamps. Subscriptions
+/// are not stamped: each frame carries its own checkpoint. Refusals carry no height.
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
 /// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
@@ -54,6 +75,7 @@ pub struct MonotonicReadLayer {
 
 struct Admission {
     heights: GroupHeights,
+    store: Arc<dyn MonotonicReadStore>,
     has_rpc_indexes: bool,
     wait_timeout: Duration,
     max_lag: u64,
@@ -61,8 +83,9 @@ struct Admission {
 }
 
 impl MonotonicReadLayer {
-    pub fn new(
+    pub(crate) fn new(
         heights: GroupHeights,
+        store: Arc<dyn MonotonicReadStore>,
         has_rpc_indexes: bool,
         wait_timeout: Duration,
         max_lag: u64,
@@ -71,6 +94,7 @@ impl MonotonicReadLayer {
         Self {
             admission: Arc::new(Admission {
                 heights,
+                store,
                 has_rpc_indexes,
                 wait_timeout,
                 max_lag,
@@ -123,15 +147,25 @@ where
 
         Box::pin(async move {
             let mut waited = None;
-            let admitted = admission
-                .admit(request.uri().path(), request.headers(), &mut waited)
-                .await;
+            let path = request.uri().path();
+            let group = method_entry(path).map(|entry| entry.group);
+            let name_service = path.starts_with(NAME_SERVICE_PREFIX);
+            let admitted = admission.admit(path, request.headers(), &mut waited).await;
             let mut response = match admitted {
                 Ok(admitted) => {
-                    if let Some(admitted) = admitted {
+                    let response_height = admitted.map(|admitted| {
+                        let response_height = admitted.response.clone();
                         request.extensions_mut().insert(admitted);
+                        response_height
+                    });
+                    let mut response = ready_inner.call(request).await?;
+                    if let (Some(response_height), Some(group)) = (response_height, group)
+                        && group != MethodGroup::Streams
+                        && is_answer(response.headers(), name_service)
+                    {
+                        admission.stamp(group, &response_height, response.headers_mut());
                     }
-                    ready_inner.call(request).await?
+                    response
                 }
                 Err(error) => tonic::Status::from(error).into_http(),
             };
@@ -140,6 +174,29 @@ where
             }
             Ok(response)
         })
+    }
+}
+
+/// The path prefix of `NameService` methods, whose `RESOURCE_EXHAUSTED` (an expired name) is an
+/// answer.
+const NAME_SERVICE_PREFIX: &str = "/sui.rpc.v2.NameService/";
+
+/// Whether the response with `headers` is an answer, which is stamped, rather than a refusal.
+/// A response without `grpc-status` in its headers is `OK` so far: its status follows its
+/// messages, in the trailers, and a stream's error there does not change its stamp.
+fn is_answer(headers: &HeaderMap, name_service: bool) -> bool {
+    let Some(status) = headers.get("grpc-status") else {
+        return true;
+    };
+    let code = status
+        .to_str()
+        .ok()
+        .and_then(|code| code.parse::<i32>().ok())
+        .map(tonic::Code::from_i32);
+    match code {
+        Some(tonic::Code::Ok | tonic::Code::NotFound) => true,
+        Some(tonic::Code::ResourceExhausted) => name_service,
+        _ => false,
     }
 }
 
@@ -182,9 +239,9 @@ impl Admission {
         };
         if current >= floor {
             self.count(group, "served_without_wait", "");
-            return Ok(Some(self.admitted(floor)));
+            return Ok(Some(self.admitted(floor, current)));
         }
-        if floor - current > self.max_lag {
+        if floor - current > self.max_lag && !self.stores_within_max_lag(group, floor, current) {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
         }
 
@@ -202,18 +259,80 @@ impl Admission {
         match after {
             GroupHeight::Ready(height) if height >= floor => {
                 self.count(group, "served_after_wait", "");
-                Ok(Some(self.admitted(floor)))
+                Ok(Some(self.admitted(floor, height)))
             }
             GroupHeight::Ready(height) => Err(self.refuse_floor(group, "timed_out", floor, height)),
             GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
         }
     }
 
-    /// A request admitted at `floor`, with the History height now.
-    fn admitted(&self, floor: u64) -> AdmittedFloor {
+    /// Whether `group`'s height read from the stores now is within the maximum lag of `floor`,
+    /// though its published height `published` is not. The heights task publishes each height
+    /// after it reads the stores, so a published height can trail them for a moment; a request
+    /// that only this delay puts out of reach waits for the next publish instead of being
+    /// refused. A gap of more than twice the maximum lag is the replica being behind, and is not
+    /// worth the reads.
+    fn stores_within_max_lag(&self, group: MethodGroup, floor: u64, published: u64) -> bool {
+        if floor - published > self.max_lag.saturating_mul(2) {
+            return false;
+        }
+        let Some(GroupHeight::Ready(now)) = self.store.group_height_now(group) else {
+            return false;
+        };
+        let within = floor.saturating_sub(now) <= self.max_lag;
+        if within && let Some(metrics) = &self.metrics {
+            metrics
+                .stale_published_heights
+                .with_label_values(&[group.as_str()])
+                .inc();
+        }
+        within
+    }
+
+    /// A request admitted at `floor` when its group's height was `height`, with the History
+    /// height now.
+    fn admitted(&self, floor: u64, height: u64) -> AdmittedFloor {
         AdmittedFloor {
             floor,
             history: *self.heights.get(MethodGroup::History).borrow(),
+            response: ResponseHeight::new(height),
+        }
+    }
+
+    /// Stamps an answer to a request of `group` with `response_height`'s checkpoint and its
+    /// epoch and timestamps. An answer whose stamp cannot be read goes out without one, which
+    /// claims nothing.
+    fn stamp(&self, group: MethodGroup, response_height: &ResponseHeight, headers: &mut HeaderMap) {
+        use sui_rpc::headers::{
+            X_SUI_CHECKPOINT_HEIGHT, X_SUI_EPOCH, X_SUI_TIMESTAMP, X_SUI_TIMESTAMP_MS,
+        };
+
+        let stamp = match response_height.resolve(|| self.store.execution_watermark()) {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                tracing::warn!("failed to read the execution watermark to stamp an answer: {e}");
+                return;
+            }
+        };
+        if stamp.execution_watermark
+            && let Some(metrics) = &self.metrics
+            && let GroupHeight::Ready(history) = *self.heights.get(MethodGroup::History).borrow()
+        {
+            metrics
+                .execution_watermark_lead_checkpoints
+                .with_label_values(&[group.as_str()])
+                .observe(stamp.checkpoint.saturating_sub(history) as f64);
+        }
+        headers.insert(X_SUI_CHECKPOINT_HEIGHT, stamp.checkpoint.into());
+        if let Some((epoch, timestamp_ms)) = self.store.epoch_and_timestamp_ms(stamp.checkpoint) {
+            headers.insert(X_SUI_EPOCH, epoch.into());
+            headers.insert(X_SUI_TIMESTAMP_MS, timestamp_ms.into());
+            if let Ok(timestamp) = crate::proto::timestamp_ms_to_proto(timestamp_ms)
+                .to_string()
+                .try_into()
+            {
+                headers.insert(X_SUI_TIMESTAMP, timestamp);
+            }
         }
     }
 
@@ -266,6 +385,8 @@ const MAX_RECORDED_REFUSAL_GAP: u64 = 1 << REFUSAL_GAP_BUCKETS;
 pub struct MonotonicReadMetrics {
     outcomes: IntCounterVec,
     refusal_gap_checkpoints: HistogramVec,
+    stale_published_heights: IntCounterVec,
+    execution_watermark_lead_checkpoints: HistogramVec,
     heights_refreshed_timestamp_ms: IntGauge,
 }
 
@@ -295,6 +416,28 @@ impl MonotonicReadMetrics {
                 registry,
             )
             .unwrap(),
+            stale_published_heights: register_int_counter_vec_with_registry!(
+                "rpc_monotonic_read_stale_published_heights",
+                "Requests whose method group's published height was more than the maximum lag \
+                 below their floor while the height read from the stores was within it. They \
+                 wait instead of being refused, and are counted again by their outcome.",
+                &["group"],
+                registry,
+            )
+            .unwrap(),
+            execution_watermark_lead_checkpoints: register_histogram_vec_with_registry!(
+                "rpc_monotonic_read_execution_watermark_lead_checkpoints",
+                "For each answer stamped with the execution watermark, how many checkpoints the \
+                 stamp was above the published History height. A client that raises its floor to \
+                 the stamp waits that long on its next History read on the same replica, or is \
+                 refused when it exceeds the maximum lag.",
+                &["group"],
+                vec![
+                    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 50.0, 100.0
+                ],
+                registry,
+            )
+            .unwrap(),
             heights_refreshed_timestamp_ms: register_int_gauge_with_registry!(
                 "rpc_monotonic_read_heights_refreshed_timestamp_ms",
                 "Unix time, in milliseconds, of the last successful refresh of the heights \
@@ -314,11 +457,41 @@ impl MonotonicReadMetrics {
     }
 }
 
+/// A store whose execution watermark and group heights a test sets. Checkpoint N is in epoch
+/// N / 10, at N * 1000 ms.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestStore {
+    pub execution_watermark: std::sync::atomic::AtomicU64,
+    pub group_height_now: std::sync::Mutex<Option<GroupHeight>>,
+}
+
+#[cfg(test)]
+impl MonotonicReadStore for TestStore {
+    fn execution_watermark(&self) -> Result<u64, String> {
+        Ok(self
+            .execution_watermark
+            .load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)> {
+        Some((checkpoint / 10, checkpoint * 1000))
+    }
+
+    fn group_height_now(&self, _group: MethodGroup) -> Option<GroupHeight> {
+        *self.group_height_now.lock().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
+    use std::sync::atomic::Ordering;
 
     use prometheus::core::Metric as _;
+    use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
+    use sui_rpc::headers::X_SUI_EPOCH;
+    use sui_rpc::headers::X_SUI_TIMESTAMP_MS;
     use tower::ServiceExt;
     use tower::service_fn;
 
@@ -332,6 +505,8 @@ mod tests {
 
     const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
     const LIST_TRANSACTIONS: &str = "/sui.rpc.v2.LedgerService/ListTransactions";
+    const LOOKUP_NAME: &str = "/sui.rpc.v2.NameService/LookupName";
+    const SUBSCRIBE: &str = "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints";
     const EXECUTE: &str = "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction";
     const WAIT: Duration = Duration::from_millis(100);
 
@@ -344,19 +519,34 @@ mod tests {
         ))
     }
 
-    /// Calls `path` with `headers` through a wait layer over a service that answers `OK`.
-    async fn respond(
+    /// What the service behind a test's wait layer does with each request it gets.
+    type Handler = fn(&AdmittedFloor) -> tonic::Code;
+
+    /// Calls `path` with `headers` through a wait layer over a service that answers with the code
+    /// `handler` returns for an admitted request (`OK` for any other), after letting it report
+    /// what the answer read.
+    async fn respond_with(
         heights: impl Into<GroupHeights>,
+        store: Arc<TestStore>,
         has_rpc_indexes: bool,
         path: &str,
         headers: &[(&str, &str)],
+        handler: Handler,
     ) -> http::Response<()> {
-        let layer = MonotonicReadLayer::new(heights.into(), has_rpc_indexes, WAIT, 1, None);
-        // The service answers `OK`, echoing the floor the layer admitted the request at.
-        let service = layer.layer(service_fn(|request: http::Request<()>| async move {
-            let mut response = http::Response::new(());
-            if let Some(floor) = request.extensions().get::<AdmittedFloor>() {
-                response.extensions_mut().insert(*floor);
+        let layer = MonotonicReadLayer::new(heights.into(), store, has_rpc_indexes, WAIT, 1, None);
+        // The service echoes what the layer admitted the request at.
+        let service = layer.layer(service_fn(move |request: http::Request<()>| async move {
+            let admitted = request.extensions().get::<AdmittedFloor>().cloned();
+            let code = admitted.as_ref().map_or(tonic::Code::Ok, handler);
+            let mut response = if code == tonic::Code::Ok {
+                http::Response::new(())
+            } else {
+                let response = tonic::Status::new(code, "").into_http::<()>();
+                let (parts, _) = response.into_parts();
+                http::Response::from_parts(parts, ())
+            };
+            if let Some(admitted) = admitted {
+                response.extensions_mut().insert(admitted);
             }
             Ok::<_, Infallible>(response)
         }));
@@ -365,6 +555,24 @@ mod tests {
             request = request.header(*name, *value);
         }
         service.oneshot(request.body(()).unwrap()).await.unwrap()
+    }
+
+    /// [`respond_with`] over a service that answers `OK` and reads nothing.
+    async fn respond(
+        heights: impl Into<GroupHeights>,
+        has_rpc_indexes: bool,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> http::Response<()> {
+        respond_with(
+            heights,
+            Default::default(),
+            has_rpc_indexes,
+            path,
+            headers,
+            |_| tonic::Code::Ok,
+        )
+        .await
     }
 
     /// Calls `path` with `headers` as [`respond`] does, and returns the refusal's
@@ -384,6 +592,29 @@ mod tests {
         }
     }
 
+    /// The `x-sui-checkpoint-height` of `response`.
+    fn stamp(response: &http::Response<()>) -> Option<u64> {
+        response
+            .headers()
+            .get(X_SUI_CHECKPOINT_HEIGHT)
+            .map(|value| value.to_str().unwrap().parse().unwrap())
+    }
+
+    /// What the wait layer admitted `response`'s request at: its floor, the History height and
+    /// the height its answer started from.
+    fn admitted(response: &http::Response<()>) -> Option<(u64, GroupHeight, u64)> {
+        response
+            .extensions()
+            .get::<AdmittedFloor>()
+            .map(|admitted| {
+                (
+                    admitted.floor,
+                    admitted.history,
+                    admitted.response.admitted(),
+                )
+            })
+    }
+
     #[tokio::test(start_paused = true)]
     async fn response_records_how_long_the_request_was_held() {
         let heights = &heights(Some(4));
@@ -401,7 +632,7 @@ mod tests {
         };
 
         // Served without waiting, and refused at once for being more than `max_lag` behind.
-        for floor in ["4", "6"] {
+        for floor in ["4", "7"] {
             assert_eq!(waited(held(floor).await), None, "floor {floor}");
         }
         // Refused once the wait ran out.
@@ -414,13 +645,7 @@ mod tests {
         heights.send_replace(GroupHeight::Ready(5));
         let response = response.await;
         assert!(tonic::Status::from_header_map(response.headers()).is_none());
-        assert_eq!(
-            response.extensions().get::<AdmittedFloor>(),
-            Some(&AdmittedFloor {
-                floor: 5,
-                history: GroupHeight::Ready(5)
-            })
-        );
+        assert_eq!(admitted(&response), Some((5, GroupHeight::Ready(5), 5)));
         assert_eq!(
             waited(response),
             Some(MonotonicReadWait(Duration::from_millis(50)))
@@ -459,6 +684,42 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
+    /// A published height can trail the stores until the heights task's next publish. A request
+    /// that only this delay puts more than the maximum lag below its floor waits for the publish.
+    #[tokio::test(start_paused = true)]
+    async fn published_height_behind_the_stores_waits_instead_of_refusing() {
+        let heights = &heights(Some(4));
+        let store = Arc::new(TestStore::default());
+        let request = |store: &Arc<TestStore>| {
+            respond_with(
+                heights,
+                store.clone(),
+                true,
+                GET_CHECKPOINT,
+                &[(X_SUI_MIN_CHECKPOINT, "6")],
+                |_| tonic::Code::Ok,
+            )
+        };
+
+        // The stores are behind too: refused at once.
+        *store.group_height_now.lock().unwrap() = Some(GroupHeight::Ready(4));
+        let start = tokio::time::Instant::now();
+        let response = request(&store).await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_some());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // The stores are within the maximum lag: held, and served once the height is published.
+        *store.group_height_now.lock().unwrap() = Some(GroupHeight::Ready(5));
+        let mut response = Box::pin(request(&store));
+        tokio::time::timeout(Duration::from_millis(50), &mut response)
+            .await
+            .expect_err("held until the height is published");
+        heights.send_replace(GroupHeight::Ready(6));
+        let response = response.await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_none());
+        assert_eq!(stamp(&response), Some(6));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn floor_at_or_below_the_height_is_served_without_waiting() {
         let heights = heights(Some(4));
@@ -471,13 +732,7 @@ mod tests {
             )
             .await;
             assert!(tonic::Status::from_header_map(response.headers()).is_none());
-            assert_eq!(
-                response.extensions().get::<AdmittedFloor>(),
-                Some(&AdmittedFloor {
-                    floor,
-                    history: GroupHeight::Ready(4)
-                })
-            );
+            assert_eq!(admitted(&response), Some((floor, GroupHeight::Ready(4), 4)));
         }
         // The handler gets the History height, not the height the request was admitted at.
         for history in [
@@ -496,14 +751,105 @@ mod tests {
                 &[(X_SUI_MIN_CHECKPOINT, "4")],
             )
             .await;
-            assert_eq!(
-                response.extensions().get::<AdmittedFloor>(),
-                Some(&AdmittedFloor { floor: 4, history })
-            );
+            assert_eq!(admitted(&response), Some((4, history, 4)));
         }
         // A request without a floor reaches the service with none.
         let response = respond(&heights, true, GET_CHECKPOINT, &[]).await;
-        assert_eq!(response.extensions().get::<AdmittedFloor>(), None);
+        assert_eq!(admitted(&response), None);
+    }
+
+    /// Each answer is stamped with the height the request was admitted at, raised to a checkpoint
+    /// the answer served, or with the execution watermark when it read live state. Refusals and
+    /// subscriptions carry no stamp, nor does a request without the header.
+    #[tokio::test(start_paused = true)]
+    async fn answers_are_stamped_and_refusals_are_not() {
+        let heights = &heights(Some(4));
+        let store = Arc::new(TestStore::default());
+        store.execution_watermark.store(9, Ordering::SeqCst);
+        let respond = |path: &'static str, handler: Handler| {
+            respond_with(
+                heights,
+                store.clone(),
+                true,
+                path,
+                &[(X_SUI_MIN_CHECKPOINT, "3")],
+                handler,
+            )
+        };
+
+        let response = respond(GET_CHECKPOINT, |_| tonic::Code::Ok).await;
+        assert_eq!(stamp(&response), Some(4));
+        assert_eq!(response.headers().get(X_SUI_EPOCH).unwrap(), "0");
+        assert_eq!(response.headers().get(X_SUI_TIMESTAMP_MS).unwrap(), "4000");
+
+        // `NOT_FOUND` is an answer.
+        let response = respond(GET_CHECKPOINT, |_| tonic::Code::NotFound).await;
+        assert_eq!(stamp(&response), Some(4));
+
+        // A checkpoint the answer served raises the stamp; live state stamps the watermark.
+        let response = respond(GET_CHECKPOINT, |admitted| {
+            admitted.response.served_at(6);
+            tonic::Code::Ok
+        })
+        .await;
+        assert_eq!(stamp(&response), Some(6));
+        let response = respond(GET_CHECKPOINT, |admitted| {
+            admitted.response.read_live_state();
+            tonic::Code::NotFound
+        })
+        .await;
+        assert_eq!(stamp(&response), Some(9));
+        assert_eq!(response.headers().get(X_SUI_EPOCH).unwrap(), "0");
+        assert_eq!(response.headers().get(X_SUI_TIMESTAMP_MS).unwrap(), "9000");
+
+        // An expired name is an answer only from `NameService`.
+        let response = respond(LOOKUP_NAME, |_| tonic::Code::ResourceExhausted).await;
+        assert_eq!(stamp(&response), Some(4));
+        let response = respond(GET_CHECKPOINT, |_| tonic::Code::ResourceExhausted).await;
+        assert_eq!(stamp(&response), None);
+
+        // Refusals from the handler.
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::OutOfRange,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Internal,
+        ] {
+            let response = respond_with(
+                heights,
+                store.clone(),
+                true,
+                GET_CHECKPOINT,
+                &[(X_SUI_MIN_CHECKPOINT, "3")],
+                match code {
+                    tonic::Code::Unavailable => |_| tonic::Code::Unavailable,
+                    tonic::Code::OutOfRange => |_| tonic::Code::OutOfRange,
+                    tonic::Code::InvalidArgument => |_| tonic::Code::InvalidArgument,
+                    _ => |_| tonic::Code::Internal,
+                },
+            )
+            .await;
+            assert_eq!(stamp(&response), None, "{code:?}");
+        }
+
+        // The layer's own refusal, a subscription, and a request without the header.
+        let response = respond_with(
+            heights,
+            store.clone(),
+            true,
+            GET_CHECKPOINT,
+            &[(X_SUI_MIN_CHECKPOINT, "100")],
+            |_| tonic::Code::Ok,
+        )
+        .await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_some());
+        assert_eq!(stamp(&response), None);
+        assert_eq!(stamp(&respond(SUBSCRIBE, |_| tonic::Code::Ok).await), None);
+        let response = respond_with(heights, store.clone(), true, GET_CHECKPOINT, &[], |_| {
+            tonic::Code::Ok
+        })
+        .await;
+        assert_eq!(stamp(&response), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -585,10 +931,10 @@ mod tests {
         let heights = heights(None);
         // Without the header.
         call(&heights, true, GET_CHECKPOINT, &[]).await.unwrap();
-        // Execution, even far behind the floor.
-        call(&heights, true, EXECUTE, &[(X_SUI_MIN_CHECKPOINT, "1000")])
-            .await
-            .unwrap();
+        // Execution, even far behind the floor, and unstamped.
+        let response = respond(&heights, true, EXECUTE, &[(X_SUI_MIN_CHECKPOINT, "1000")]).await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_none());
+        assert_eq!(stamp(&response), None);
         // Methods outside the table.
         call(
             &heights,
@@ -618,8 +964,14 @@ mod tests {
     async fn refusal_gap_metric_caps_a_client_chosen_floor() {
         let metrics = Arc::new(MonotonicReadMetrics::new(&Registry::new()));
         let heights = heights(Some(4));
-        let layer =
-            MonotonicReadLayer::new((&heights).into(), true, WAIT, 1, Some(metrics.clone()));
+        let layer = MonotonicReadLayer::new(
+            (&heights).into(),
+            Arc::new(TestStore::default()),
+            true,
+            WAIT,
+            1,
+            Some(metrics.clone()),
+        );
         let service = layer.layer(service_fn(|_: http::Request<()>| async {
             Ok::<_, Infallible>(http::Response::new(()))
         }));

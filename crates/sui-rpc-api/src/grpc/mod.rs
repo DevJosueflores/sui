@@ -256,6 +256,7 @@ mod tests {
             let router = Services::new()
                 .monotonic_reads(Some(MonotonicReadLayer::new(
                     GroupHeights::from(&heights),
+                    Arc::new(crate::monotonic_read::TestStore::default()),
                     true,
                     Duration::from_secs(5),
                     1,
@@ -301,6 +302,7 @@ mod tests {
             .timeout(None)
             .monotonic_reads(Some(MonotonicReadLayer::new(
                 GroupHeights::from(&heights),
+                Arc::new(crate::monotonic_read::TestStore::default()),
                 true,
                 Duration::from_secs(5),
                 1,

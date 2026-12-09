@@ -81,6 +81,7 @@ use crate::ledger_history::watermark::merge_covered_checkpoint_bound;
 use crate::metrics::SubscriptionFrameKind;
 use crate::metrics::SubscriptionStreamMetrics;
 use crate::read_mask_defaults;
+use crate::reader::DisplayReads;
 use crate::subscription::ExecutedTransactionMatches;
 use crate::subscription::PER_TX_SUBSCRIPTION_CHANNEL_SIZE;
 use crate::subscription::SubscriptionCheckpoint;
@@ -883,7 +884,9 @@ fn render_checkpoint_message(
     if let Some(tx_mask) = read_mask.subtree(Checkpoint::TRANSACTIONS_FIELD) {
         // One JSON budget for the whole checkpoint, as in `GetCheckpoint`.
         let mut json_budget = service.config.max_json_move_value_response_size();
-        let render_context = RenderContext::new(&service.reader, Some(object_set));
+        // Subscriptions render ahead of the indexes and carry no stamp.
+        let render_context =
+            RenderContext::new(&service.reader, Some(object_set), DisplayReads::latest());
         for (message, tx) in checkpoint_message
             .transactions_mut()
             .iter_mut()
@@ -953,7 +956,8 @@ fn render_executed_transaction_message(
     // a transaction's events exhaust `max_json_move_value_response_size`, the
     // remaining events have `json` there but not here.
     let mut json_budget = service.config.max_json_move_value_response_size();
-    let render_context = RenderContext::new(&service.reader, Some(object_set));
+    let render_context =
+        RenderContext::new(&service.reader, Some(object_set), DisplayReads::latest());
     service.annotate_checkpoint_transaction(
         &mut message,
         tx,
@@ -1012,7 +1016,8 @@ fn render_event_message(
         .as_ref()
         .expect("matched event implies events")
         .data[event_index as usize];
-    let render_context = RenderContext::new(&service.reader, Some(object_set));
+    let render_context =
+        RenderContext::new(&service.reader, Some(object_set), DisplayReads::latest());
     let mut proto_event = service.render_event_to_proto(event, read_mask, &render_context);
     if read_mask.contains(ProtoEvent::CHECKPOINT_FIELD.name) {
         proto_event.checkpoint = Some(checkpoint);

@@ -59,19 +59,28 @@ impl StateReader {
             .map_err(StorageError::custom)
     }
 
-    #[tracing::instrument(skip(self))]
-    pub fn get_display_object_v2_by_type(
+    /// The Display object of `object_type`, read through `reads`. `Ok(None)` if the type has
+    /// none; `Err` with the reason if `reads` cannot read it.
+    #[tracing::instrument(skip(self, reads))]
+    pub(crate) fn get_display_object_v2_by_type(
         &self,
         object_type: &move_core_types::language_storage::StructTag,
-    ) -> Option<sui_types::display_registry::Display> {
-        let object_id =
-            sui_types::display_registry::display_object_id(object_type.clone().into()).ok()?;
+        reads: &DisplayReads,
+    ) -> Result<Option<sui_types::display_registry::Display>, String> {
+        let Ok(object_id) =
+            sui_types::display_registry::display_object_id(object_type.clone().into())
+        else {
+            return Ok(None);
+        };
 
-        let object = self.inner.get_object(&object_id)?;
+        let Some(object) = reads.object(self, object_id)? else {
+            return Ok(None);
+        };
 
-        let move_object = object.data.try_as_move()?;
-
-        bcs::from_bytes(move_object.contents()).ok()
+        Ok(object
+            .data
+            .try_as_move()
+            .and_then(|move_object| bcs::from_bytes(move_object.contents()).ok()))
     }
 
     #[tracing::instrument(skip(self))]
@@ -671,14 +680,137 @@ impl From<TransactionNotFoundError> for crate::RpcError {
     }
 }
 
+/// The objects one response's Display renders read: each type's Display object, and every object
+/// a template loads. Each object is read once per response, so every render in it sees the same
+/// version.
+///
+/// - [`Self::latest`] reads each object's newest version. A response that reads live state is
+///   stamped with the execution watermark, read after it, which covers them.
+/// - [`Self::at_checkpoint`] reads each object as of the end of a checkpoint: the checkpoint an
+///   opted-in response is stamped with, so the stamp covers its Display too. The newest version
+///   is used when the transaction that wrote it is in a checkpoint at or below it; otherwise the
+///   object's version at the checkpoint comes from the rpc indexes, as `at_checkpoint` reads do.
+///   An object the node cannot read at the checkpoint (no rpc indexes, the indexes below it, or
+///   the version pruned) fails the render that needs it, which carries the reason in its
+///   `errors`, and not the request.
+#[derive(Debug)]
+pub(crate) struct DisplayReads {
+    at_checkpoint: Option<u64>,
+    read: std::sync::Mutex<HashMap<ObjectID, Result<Option<sui_types::object::Object>, String>>>,
+}
+
+impl DisplayReads {
+    pub(crate) fn latest() -> Self {
+        Self::new(None)
+    }
+
+    pub(crate) fn at_checkpoint(checkpoint: u64) -> Self {
+        Self::new(Some(checkpoint))
+    }
+
+    /// The reads of a response to a request the wait layer admitted, or did not (`None`): at
+    /// the checkpoint the response is stamped with, or the newest versions if it reads live
+    /// state or is not stamped. Call it after the handler reports what the response reads.
+    pub(crate) fn for_response(admitted: Option<&crate::monotonic_read::AdmittedFloor>) -> Self {
+        Self::new(admitted.and_then(|admitted| admitted.response.checkpoint()))
+    }
+
+    fn new(at_checkpoint: Option<u64>) -> Self {
+        Self {
+            at_checkpoint,
+            read: Default::default(),
+        }
+    }
+
+    /// Object `id`, as these reads see it. `Ok(None)` if it does not exist there.
+    pub(crate) fn object(
+        &self,
+        state: &StateReader,
+        id: ObjectID,
+    ) -> Result<Option<sui_types::object::Object>, String> {
+        if let Some(read) = self.read.lock().unwrap().get(&id) {
+            return read.clone();
+        }
+        let read = match self.at_checkpoint {
+            None => Ok(state.inner().get_object(&id)),
+            Some(checkpoint) => object_at_checkpoint(state, id, checkpoint).map_err(|e| {
+                format!(
+                    "object {id} cannot be read as of checkpoint {checkpoint} on this node: {}",
+                    e
+                )
+            }),
+        };
+        self.read.lock().unwrap().insert(id, read.clone());
+        read
+    }
+}
+
+/// Object `id` as of the end of `checkpoint`, for [`DisplayReads::at_checkpoint`].
+fn object_at_checkpoint(
+    state: &StateReader,
+    id: ObjectID,
+    checkpoint: u64,
+) -> Result<Option<sui_types::object::Object>, crate::RpcError> {
+    use sui_types::storage::ObjectOrTombstone;
+
+    let reader = state.inner();
+    let newest = match reader.get_object(&id) {
+        Some(object) => Some(object),
+        None => match reader.get_latest_object_or_tombstone(&id)? {
+            // No version at all: the object never existed, or its removal was pruned, which
+            // happens only below every checkpoint this node answers for.
+            None => return Ok(None),
+            Some(ObjectOrTombstone::Object(object)) => Some(object),
+            Some(ObjectOrTombstone::Tombstone(_)) => None,
+        },
+    };
+    if let Some(object) = newest
+        && written_at_or_before(reader.as_ref(), &object.previous_transaction, checkpoint)
+    {
+        return Ok(Some(object));
+    }
+    let upper_bound = state.at_checkpoint_upper_bound()?;
+    let object = state
+        .get_object_version_at_checkpoint(id, checkpoint, &upper_bound)?
+        .and_then(|version| reader.get_object_by_key(&id, version));
+    state.at_checkpoint_lower_bound()?.check(checkpoint)?;
+    // A version the index names that the store does not hold as a live object is the deletion or
+    // wrap it records: the lower bound above keeps every version at `checkpoint`.
+    Ok(object)
+}
+
+/// Whether `transaction` is in a checkpoint at or below `checkpoint`. A transaction with no
+/// checkpoint recorded is either pruned, which deletes its effects with the record in one write,
+/// so it is in a checkpoint below every one this node answers for, or not in a checkpoint this
+/// node has finished executing yet, with its effects present.
+pub(crate) fn written_at_or_before(
+    reader: &dyn RpcStateReader,
+    transaction: &TransactionDigest,
+    checkpoint: u64,
+) -> bool {
+    match reader.get_transaction_checkpoint(transaction) {
+        Some(written) => written <= checkpoint,
+        None => reader.get_transaction_effects(transaction).is_none(),
+    }
+}
+
 pub struct DisplayStore<'s, S> {
     state: &'s StateReader,
     resolver: &'s SyncResolver<S>,
+    reads: &'s DisplayReads,
 }
 
 impl<'s, S> DisplayStore<'s, S> {
-    pub fn new(state: &'s StateReader, resolver: &'s SyncResolver<S>) -> Self {
-        Self { state, resolver }
+    pub(crate) fn new(
+        state: &'s StateReader,
+        resolver: &'s SyncResolver<S>,
+        reads: &'s DisplayReads,
+    ) -> Self {
+        Self {
+            state,
+            resolver,
+            reads,
+        }
     }
 }
 
@@ -688,7 +820,11 @@ impl<S: SyncPackageStore + Sync> sui_display::v2::Store for DisplayStore<'_, S> 
         &self,
         id: move_core_types::account_address::AccountAddress,
     ) -> anyhow::Result<Option<(move_core_types::annotated_value::MoveTypeLayout, Vec<u8>)>> {
-        let Some(object) = self.state.inner().get_object(&id.into()) else {
+        let Some(object) = self
+            .reads
+            .object(self.state, id.into())
+            .map_err(anyhow::Error::msg)?
+        else {
             return Ok(None);
         };
 

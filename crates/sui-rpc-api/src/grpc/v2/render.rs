@@ -28,7 +28,7 @@ use sui_types::is_system_package;
 use sui_types::storage::BackingPackageStore;
 
 use crate::RpcService;
-use crate::reader::{DisplayStore, StateReader};
+use crate::reader::{DisplayReads, DisplayStore, StateReader};
 
 /// Upper bound on the summed serialized size of the packages in a [`PackageCache`]. A parsed
 /// framework package takes 7 to 11 times its serialized size in memory, so the cache holds
@@ -178,23 +178,65 @@ impl SyncPackageStore for RenderPackageStore<'_> {
     }
 }
 
-/// Resolves type layouts for one response against a fixed object overlay.
+/// Resolves type layouts for one response against a fixed object overlay, and reads the objects
+/// its Display renders need through one [`DisplayReads`].
 pub(crate) struct RenderContext<'a> {
     reader: &'a StateReader,
     overlay: Option<&'a ObjectSet>,
     layout_resolver: OnceLock<SyncResolver<RenderPackageStore<'a>>>,
+    display_reads: RenderDisplayReads<'a>,
+}
+
+enum RenderDisplayReads<'a> {
+    Own(DisplayReads),
+    /// Shared by every item of a stream.
+    Shared(&'a DisplayReads),
 }
 
 impl<'a> RenderContext<'a> {
-    pub(crate) fn empty(reader: &'a StateReader) -> Self {
-        Self::new(reader, None)
+    /// A context with no object overlay whose Display renders read through `display_reads`.
+    pub(crate) fn empty(reader: &'a StateReader, display_reads: DisplayReads) -> Self {
+        Self::new(reader, None, display_reads)
     }
 
-    pub(crate) fn new(reader: &'a StateReader, overlay: Option<&'a ObjectSet>) -> Self {
+    /// A context whose Display renders read through `display_reads`: for a response stamped
+    /// with a checkpoint, [`DisplayReads::for_response`], built after the handler reports what
+    /// the response reads.
+    pub(crate) fn new(
+        reader: &'a StateReader,
+        overlay: Option<&'a ObjectSet>,
+        display_reads: DisplayReads,
+    ) -> Self {
+        Self::with(reader, overlay, RenderDisplayReads::Own(display_reads))
+    }
+
+    /// A context whose Display renders read through `display_reads`, which the contexts of
+    /// other items of the same stream share.
+    pub(crate) fn shared(
+        reader: &'a StateReader,
+        overlay: Option<&'a ObjectSet>,
+        display_reads: &'a DisplayReads,
+    ) -> Self {
+        Self::with(reader, overlay, RenderDisplayReads::Shared(display_reads))
+    }
+
+    fn with(
+        reader: &'a StateReader,
+        overlay: Option<&'a ObjectSet>,
+        display_reads: RenderDisplayReads<'a>,
+    ) -> Self {
         Self {
             reader,
             overlay,
             layout_resolver: OnceLock::new(),
+            display_reads,
+        }
+    }
+
+    fn display_reads(&self) -> &DisplayReads {
+        match &self.display_reads {
+            RenderDisplayReads::Own(reads) => reads,
+            RenderDisplayReads::Shared(reads) => reads,
         }
     }
 
@@ -295,7 +337,18 @@ impl RpcService {
             max_nodes: self.config.display().max_format_nodes(),
             max_loads: self.config.display().max_object_loads(),
         };
-        let display_object = self.reader.get_display_object_v2_by_type(object_type)?;
+        let display_reads = context.display_reads();
+        let display_object = match self
+            .reader
+            .get_display_object_v2_by_type(object_type, display_reads)
+        {
+            Ok(display_object) => display_object?,
+            Err(reason) => {
+                let mut display = Display::default();
+                display.set_errors(reason);
+                return Some(display);
+            }
+        };
         let display_template =
             sui_display::v2::Display::parse(limits, display_object.fields()).ok()?;
 
@@ -303,8 +356,10 @@ impl RpcService {
         let layout = resolver.datatype_layout(object_type).ok()?.into_layout();
 
         let root = sui_display::v2::OwnedSlice::new(layout, contents.to_owned());
-        let interpreter =
-            sui_display::v2::Interpreter::new(root, DisplayStore::new(&self.reader, resolver));
+        let interpreter = sui_display::v2::Interpreter::new(
+            root,
+            DisplayStore::new(&self.reader, resolver, display_reads),
+        );
 
         let mut display = Display::default();
 

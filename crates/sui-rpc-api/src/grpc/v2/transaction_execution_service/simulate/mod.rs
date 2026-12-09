@@ -7,6 +7,7 @@ use crate::RpcError;
 use crate::RpcService;
 use crate::error::InsufficientGasBalanceError;
 use crate::grpc::v2::render::{ExecutedAt, RenderContext};
+use crate::reader::DisplayReads;
 use itertools::Itertools;
 use sui_protocol_config::ProtocolConfig;
 use sui_protocol_config::ProtocolVersion;
@@ -274,7 +275,10 @@ pub fn simulate_transaction(
         ));
     }
 
-    let render_context = RenderContext::new(&service.reader, Some(&objects));
+    // Simulation reads live state, so an opted-in answer is stamped with the execution
+    // watermark, which covers Display at the newest versions.
+    let render_context =
+        RenderContext::new(&service.reader, Some(&objects), DisplayReads::latest());
     let transaction = if let Some(submask) = read_mask.subtree("transaction") {
         let mut message = ExecutedTransaction::default();
         let transaction = sui_sdk_types::Transaction::try_from(transaction)?;

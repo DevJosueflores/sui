@@ -16,17 +16,22 @@
 //!   The subscription service publishes Streams' as it delivers each checkpoint.
 //! - [`MonotonicReadLayer`] admits or refuses each request before its body is decoded, so it sees
 //!   only the method path and the headers, never read masks or selectors. It hands the handler
-//!   the floor it admitted a request at and the History height then (`AdmittedFloor`), for
-//!   answers that depend on data the method's group height does not cover.
+//!   the floor it admitted a request at, the History height then, and the [`ResponseHeight`] the
+//!   answer is stamped with (`AdmittedFloor`). Once the handler returns, it stamps each answer
+//!   with `x-sui-checkpoint-height` and the epoch and timestamps of that checkpoint.
 
 mod heights;
 mod layer;
 mod methods;
+mod stamp;
 
-pub(crate) use heights::spawn_fullnode_heights_task;
+pub(crate) use heights::{FullnodeStore, spawn_fullnode_heights_task};
 pub use heights::{GroupHeight, GroupHeights, HeightChanges};
+#[cfg(test)]
+pub(crate) use layer::TestStore;
 pub use layer::{MonotonicReadLayer, MonotonicReadMetrics};
 pub use methods::{MethodEntry, MethodGroup, method_entry};
+pub(crate) use stamp::ResponseHeight;
 
 use std::time::Duration;
 
@@ -55,7 +60,7 @@ pub struct MonotonicReadWait(pub Duration);
 /// extensions. The layer admits a request once its method group's height reaches the floor; a
 /// handler whose answers can depend on data that trails that height checks them against
 /// `history`. Servers without the layer (validators, sui-fork, Simulacrum) never set it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct AdmittedFloor {
     pub floor: u64,
     /// The History height when the layer admitted the request: the highest checkpoint every rpc
@@ -63,6 +68,14 @@ pub(crate) struct AdmittedFloor {
     /// server without rpc indexes. Published heights never run ahead of the stores, so every rpc
     /// index has committed at least this checkpoint while the handler runs.
     pub history: GroupHeight,
+    /// The checkpoint the answer is stamped with, starting at the method group's height when the
+    /// layer admitted the request.
+    pub response: ResponseHeight,
+}
+
+/// What the wait layer admitted `request` at, if it did (see [`AdmittedFloor`]).
+pub(crate) fn admitted_floor<T>(request: &tonic::Request<T>) -> Option<AdmittedFloor> {
+    request.extensions().get::<AdmittedFloor>().cloned()
 }
 
 /// The floor `headers` asks for, or `None` when the request does not opt in. `INVALID_ARGUMENT`

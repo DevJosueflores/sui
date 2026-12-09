@@ -5,6 +5,7 @@ use crate::ErrorReason;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::render::{ExecutedAt, RenderContext};
+use crate::reader::DisplayReads;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
@@ -59,6 +60,10 @@ impl TransactionExecutionService for RpcService {
             );
         }
         let client_protocol_version = crate::client_protocol_version(request.metadata());
+        // Simulation runs against the node's live state.
+        if let Some(admitted) = crate::monotonic_read::admitted_floor(&request) {
+            admitted.response.read_live_state();
+        }
         let request = request.into_inner();
         tokio::task::spawn_blocking(move || {
             simulate::simulate_transaction(&service, request, client_protocol_version)
@@ -172,7 +177,9 @@ pub async fn execute_transaction(
             objects.insert(o);
         }
 
-        let render_context = RenderContext::new(&service.reader, Some(&objects));
+        // Execution answers are not stamped by the wait layer.
+        let render_context =
+            RenderContext::new(&service.reader, Some(&objects), DisplayReads::latest());
         let events = read_mask
             .subtree(ExecutedTransaction::EVENTS_FIELD)
             .and_then(|mask| {
