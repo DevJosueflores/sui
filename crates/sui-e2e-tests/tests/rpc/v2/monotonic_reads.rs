@@ -9,9 +9,12 @@ use std::time::Duration;
 use sui_macros::sim_test;
 use sui_rpc::field::FieldMask;
 use sui_rpc::field::FieldMaskUtil;
+use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
 use sui_rpc::proto::sui::rpc::v2::ErrorReason;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointResponse;
+use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
+use sui_rpc::proto::sui::rpc::v2::GetTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::ListTransactionsRequest;
 use sui_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
 use sui_rpc_api::monotonic_read::X_SUI_MIN_CHECKPOINT;
@@ -273,4 +276,144 @@ async fn fullnode_without_indexes_honors_the_floor() {
     let error_info = error_info(&status);
     assert_eq!(error_info.reason, ErrorReason::NotServedHere.as_str_name());
     assert_eq!(error_info.metadata["cause"], "no_rpc_indexes");
+}
+
+/// The `x-sui-checkpoint-height` of a response or refusal, if it carries one.
+fn stamp(metadata: &tonic::metadata::MetadataMap) -> Option<u64> {
+    metadata
+        .get(X_SUI_CHECKPOINT_HEIGHT)
+        .map(|height| height.to_str().unwrap().parse().unwrap())
+}
+
+/// An opted-in answer carries the checkpoint it is bounded by: `GetCheckpoint` for the latest
+/// checkpoint returns exactly the checkpoint it is stamped with, a listing is stamped when it
+/// opens, a refusal carries no stamp, and the epoch and timestamp headers are those of the stamp.
+#[sim_test]
+async fn opted_in_answers_are_stamped_with_their_bound() {
+    const WAIT: Duration = Duration::from_secs(30);
+    let (_cluster, mut client) = cluster(sui_config::RpcConfig {
+        enable_indexing: Some(true),
+        monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
+        ..Default::default()
+    })
+    .await;
+
+    for _ in 0..10 {
+        let response = client
+            .get_checkpoint(at_floor(
+                GetCheckpointRequest::latest()
+                    .with_read_mask(FieldMask::from_paths(["sequence_number", "summary.epoch"])),
+                "0",
+            ))
+            .await
+            .unwrap();
+        let height = stamp(response.metadata()).expect("an answer is stamped");
+        let checkpoint = response.into_inner().checkpoint.unwrap();
+        assert_eq!(checkpoint.sequence_number.unwrap(), height);
+
+        let transactions = client
+            .list_transactions(at_floor(
+                ListTransactionsRequest::default(),
+                &height.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(stamp(transactions.metadata()).unwrap() >= height);
+    }
+
+    let response = client
+        .get_checkpoint(at_floor(latest_checkpoint(), "0"))
+        .await
+        .unwrap();
+    let height = stamp(response.metadata()).unwrap();
+    let summary = client
+        .get_checkpoint(
+            GetCheckpointRequest::by_sequence_number(height).with_read_mask(FieldMask::from_paths(
+                ["summary.epoch", "summary.timestamp"],
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoint
+        .unwrap()
+        .summary
+        .unwrap();
+    let metadata = response.metadata();
+    assert_eq!(
+        metadata.get("x-sui-epoch").unwrap().to_str().unwrap(),
+        summary.epoch.unwrap().to_string()
+    );
+    assert_eq!(
+        metadata.get("x-sui-timestamp").unwrap().to_str().unwrap(),
+        summary.timestamp.unwrap().to_string()
+    );
+
+    let status = client
+        .get_checkpoint(at_floor(latest_checkpoint(), &(height + 1_000).to_string()))
+        .await
+        .unwrap_err();
+    assert_eq!(stamp(status.metadata()), None);
+    assert_eq!(status.metadata().get("x-sui-epoch"), None);
+}
+
+/// A latest object read reads live state, so it is stamped with the execution watermark, read
+/// after the object: the transaction that wrote the version it returns is in a checkpoint at or
+/// below its stamp. A client that raises its floor to that stamp is then answered by a History
+/// read on the same replica, after a wait if the history indexes trail it, not refused.
+#[sim_test]
+async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
+    const WAIT: Duration = Duration::from_secs(30);
+    let (_cluster, mut client) = cluster(sui_config::RpcConfig {
+        enable_indexing: Some(true),
+        monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
+        ..Default::default()
+    })
+    .await;
+
+    for _ in 0..10 {
+        // The clock changes in every checkpoint.
+        let response = client
+            .get_object(at_floor(
+                GetObjectRequest::new(&"0x6".parse().unwrap()).with_read_mask(
+                    FieldMask::from_paths(["previous_transaction", "version", "display"]),
+                ),
+                "0",
+            ))
+            .await
+            .unwrap();
+        let height = stamp(response.metadata()).expect("an answer is stamped");
+        let previous_transaction = response
+            .into_inner()
+            .object
+            .unwrap()
+            .previous_transaction
+            .unwrap();
+
+        let written_at = client
+            .get_transaction(
+                GetTransactionRequest::new(&previous_transaction.parse().unwrap())
+                    .with_read_mask(FieldMask::from_paths(["checkpoint"])),
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .transaction
+            .unwrap()
+            .checkpoint
+            .unwrap();
+        assert!(
+            written_at <= height,
+            "written at {written_at}, stamped {height}"
+        );
+
+        let transactions = client
+            .list_transactions(at_floor(
+                ListTransactionsRequest::default(),
+                &height.to_string(),
+            ))
+            .await
+            .expect("a History read at a floor raised by a live read waits instead of refusing");
+        assert!(stamp(transactions.metadata()).unwrap() >= height);
+    }
 }
