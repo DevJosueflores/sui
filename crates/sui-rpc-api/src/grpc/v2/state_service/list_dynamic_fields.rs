@@ -7,6 +7,8 @@ use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::render::RenderContext;
+use crate::monotonic_read::AdmittedFloor;
+use crate::reader::DisplayReads;
 use crate::reader::indexes_disabled;
 use bytes::Bytes;
 use move_core_types::language_storage::StructTag;
@@ -32,7 +34,7 @@ use sui_types::storage::OwnedObjectOwner;
 use sui_types::storage::RpcIndexes;
 
 use super::checkpoint::PinnedStateRead;
-use super::checkpoint::resolve_pinned;
+use super::checkpoint::resolve_state_read;
 use super::cursor::StateCursor;
 use super::cursor::StateCursorKey;
 use super::cursor::decode_page_token;
@@ -46,10 +48,12 @@ const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE_BYTES: usize = 512 * 1024; // 512KiB
 const READ_MASK_DEFAULT: &str = crate::read_mask_defaults::DYNAMIC_FIELD;
 
+/// `admitted` is what the wait layer admitted the request at, if it did.
 #[tracing::instrument(skip(service))]
 pub fn list_dynamic_fields(
     service: &RpcService,
     request: ListDynamicFieldsRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<ListDynamicFieldsResponse> {
     let reader = service.reader.inner();
     let current_indexes = reader.indexes().ok_or_else(indexes_disabled)?;
@@ -136,9 +140,12 @@ pub fn list_dynamic_fields(
             (pin, lower, Bound::Unbounded, false, page_size, None)
         };
 
-    let pinned = pin
-        .map(|pin| resolve_pinned(reader.as_ref(), pin, true))
-        .transpose()?;
+    // A snapshot read loads each field and child object at the version its index row names, so
+    // the answer holds nothing newer than the snapshot.
+    let pinned = resolve_state_read(reader.as_ref(), pin, admitted.as_ref(), true)?;
+    // A request without a pin pages with the legacy token even when it reads the newest
+    // snapshot, so a later page sent without `x-sui-min-checkpoint` resumes in current state.
+    let cursor_checkpoint = pin.and(pinned.as_ref().map(|pinned| pinned.checkpoint));
     let indexes: &dyn RpcIndexes = pinned
         .as_ref()
         .map_or(current_indexes, |p| p.indexes.as_ref());
@@ -151,7 +158,10 @@ pub fn list_dynamic_fields(
     } else {
         Vec::new()
     };
-    let render_context = RenderContext::empty(&service.reader);
+    let render_context = RenderContext::empty(
+        &service.reader,
+        DisplayReads::for_response(admitted.as_ref()),
+    );
     let mut size_bytes = 0;
     let mut hit_limit = false;
     let mut last_key: Option<DynamicFieldKey> = None;
@@ -176,11 +186,11 @@ pub fn list_dynamic_fields(
             dynamic_field
         };
 
-        if let Some(pinned) = &pinned {
+        if let Some(checkpoint) = cursor_checkpoint {
             let key = entry.into_key();
             if exhausted_end_reason.is_some() {
                 let cursor = StateCursor {
-                    checkpoint: pinned.checkpoint,
+                    checkpoint,
                     key: StateCursorKey::DynamicFields { key },
                 }
                 .encode();
@@ -223,9 +233,9 @@ pub fn list_dynamic_fields(
         message.cursors = cursors;
         message.end = Some(QueryEnd::default().with_reason(end_reason));
     } else if let Some(next_entry) = next_entry {
-        message.next_page_token = Some(match &pinned {
-            Some(pinned) => StateCursor {
-                checkpoint: pinned.checkpoint,
+        message.next_page_token = Some(match cursor_checkpoint {
+            Some(checkpoint) => StateCursor {
+                checkpoint,
                 key: StateCursorKey::DynamicFields {
                     key: last_key.expect("next row only peeked after non-empty page"),
                 },
@@ -561,6 +571,7 @@ mod tests {
 
     use super::*;
     use crate::grpc::v2::state_service::test_support::TestStateStore;
+    use crate::grpc::v2::state_service::test_support::admitted_at;
     use crate::grpc::v2::state_service::test_support::dummy_struct_bytes;
     use crate::grpc::v2::state_service::test_support::make_dynamic_field_u64;
     use crate::grpc::v2::state_service::test_support::make_dynamic_object_field_u64;
@@ -618,7 +629,7 @@ mod tests {
         req10.at_checkpoint = Some(10);
         req10.read_mask = Some(mask.clone());
         req10.options = Some(QueryOptions::default());
-        let resp10 = list_dynamic_fields(&service, req10).unwrap();
+        let resp10 = list_dynamic_fields(&service, req10, None).unwrap();
         assert_eq!(resp10.dynamic_fields.len(), 2);
         assert_eq!(resp10.cursors.len(), 2);
         assert_eq!(
@@ -662,7 +673,7 @@ mod tests {
         req11.at_checkpoint = Some(11);
         req11.read_mask = Some(mask);
         req11.options = Some(QueryOptions::default());
-        let resp11 = list_dynamic_fields(&service, req11).unwrap();
+        let resp11 = list_dynamic_fields(&service, req11, None).unwrap();
         let inline_11 = resp11
             .dynamic_fields
             .iter()
@@ -699,7 +710,7 @@ mod tests {
         req_desc.parent = Some(parent.to_string());
         req_desc.at_checkpoint = Some(10);
         req_desc.options = Some(desc_opts);
-        let resp_desc = list_dynamic_fields(&service, req_desc).unwrap();
+        let resp_desc = list_dynamic_fields(&service, req_desc, None).unwrap();
         assert_eq!(
             resp_desc.dynamic_fields[0].field_id(),
             resp10.dynamic_fields[1].field_id()
@@ -728,7 +739,9 @@ mod tests {
         bad_req.parent = Some(parent.to_string());
         bad_req.options = Some(bad_opts);
         assert_eq!(
-            list_dynamic_fields(&service, bad_req).unwrap_err().code(),
+            list_dynamic_fields(&service, bad_req, None)
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
     }
@@ -760,7 +773,7 @@ mod tests {
         value_type_only.parent = Some(parent.to_string());
         value_type_only.at_checkpoint = Some(1);
         value_type_only.read_mask = Some(FieldMask::from_str("kind,value_type"));
-        let vt_resp = list_dynamic_fields(&service, value_type_only).unwrap();
+        let vt_resp = list_dynamic_fields(&service, value_type_only, None).unwrap();
         assert_eq!(vt_resp.dynamic_fields.len(), 1);
         assert_eq!(
             vt_resp.dynamic_fields[0].value_type(),
@@ -772,7 +785,7 @@ mod tests {
         pinned_req.at_checkpoint = Some(1);
         pinned_req.read_mask = Some(FieldMask::from_str("kind,child_object.version"));
         assert_refusal(
-            list_dynamic_fields(&service, pinned_req.clone()).unwrap_err(),
+            list_dynamic_fields(&service, pinned_req.clone(), None).unwrap_err(),
             tonic::Code::Unavailable,
             ErrorReason::NotReady,
             "pruning_race",
@@ -780,7 +793,7 @@ mod tests {
         // Drop field version too -> pinned refuses with pruning_race, unpinned skips cleanly.
         store.drop_object_version(dof_field_id, SequenceNumber::from_u64(1));
         assert_refusal(
-            list_dynamic_fields(&service, pinned_req).unwrap_err(),
+            list_dynamic_fields(&service, pinned_req, None).unwrap_err(),
             tonic::Code::Unavailable,
             ErrorReason::NotReady,
             "pruning_race",
@@ -789,7 +802,7 @@ mod tests {
         let mut unpinned_req = ListDynamicFieldsRequest::default();
         unpinned_req.parent = Some(parent.to_string());
         unpinned_req.read_mask = Some(FieldMask::from_str("kind,field_object.version"));
-        let unpinned = list_dynamic_fields(&service, unpinned_req).unwrap();
+        let unpinned = list_dynamic_fields(&service, unpinned_req, None).unwrap();
         assert!(unpinned.dynamic_fields.is_empty());
     }
 
@@ -830,7 +843,7 @@ mod tests {
             req.parent = Some(parent.to_string());
             req.at_checkpoint = Some(1);
             req.options = Some(opts);
-            let page = list_dynamic_fields(&service, req).unwrap();
+            let page = list_dynamic_fields(&service, req, None).unwrap();
             seen.extend(
                 page.dynamic_fields
                     .iter()
@@ -848,5 +861,87 @@ mod tests {
                 poor.to_canonical_string(true),
             ]
         );
+    }
+
+    fn field_version(response: &ListDynamicFieldsResponse, field_id: ObjectID) -> u64 {
+        response
+            .dynamic_fields
+            .iter()
+            .find(|field| field.field_id() == field_id.to_canonical_string(true))
+            .unwrap()
+            .field_object
+            .as_ref()
+            .unwrap()
+            .version()
+    }
+
+    /// A request with `x-sui-min-checkpoint` and no pin reads the newest snapshot, loads each
+    /// field at the version that snapshot names, is stamped with it, and pages with the legacy
+    /// token, which a request without the header resumes.
+    #[test]
+    fn opted_in_legacy_read_loads_fields_at_newest_snapshot() {
+        let (store, service) = TestStateStore::open(5);
+        let parent = test_object_id(0xAA);
+        let first_id = test_object_id(0x01);
+        let second_id = test_object_id(0x02);
+        let first_v1 = make_dynamic_field_u64(parent, first_id, 1, 7, 111);
+        store.put_object(first_v1.clone());
+        store.put_object(make_dynamic_field_u64(parent, second_id, 1, 8, 222));
+        store.take_snapshot(10);
+        // Version 2 of the first field is committed after snapshot 10.
+        store.replace_object(
+            &first_v1,
+            make_dynamic_field_u64(parent, first_id, 2, 7, 999),
+        );
+
+        let mut request = ListDynamicFieldsRequest::default();
+        request.parent = Some(parent.to_string());
+        request.read_mask = Some(FieldMask::from_str("field_id,field_object.version"));
+
+        let current = list_dynamic_fields(&service, request.clone(), None).unwrap();
+        assert_eq!(field_version(&current, first_id), 2);
+
+        let admitted = admitted_at(9);
+        let snapshot =
+            list_dynamic_fields(&service, request.clone(), Some(admitted.clone())).unwrap();
+        assert_eq!(snapshot.dynamic_fields.len(), 2);
+        assert_eq!(field_version(&snapshot, first_id), 1);
+        assert_eq!(admitted.response.checkpoint(), Some(10));
+
+        let mut first_page = request.clone();
+        first_page.page_size = Some(1);
+        let page1 = list_dynamic_fields(&service, first_page, Some(admitted_at(9))).unwrap();
+        assert_eq!(page1.dynamic_fields.len(), 1);
+        assert!(page1.cursors.is_empty());
+        assert!(page1.end.is_none());
+        let token = page1.next_page_token.unwrap();
+        assert!(bcs::from_bytes::<LegacyPageToken>(&token).is_ok());
+
+        let mut next_page = request;
+        next_page.page_token = Some(token);
+        let page2 = list_dynamic_fields(&service, next_page, None).unwrap();
+        assert_eq!(page2.dynamic_fields.len(), 1);
+        assert_ne!(
+            page1.dynamic_fields[0].field_id(),
+            page2.dynamic_fields[0].field_id()
+        );
+    }
+
+    /// On a node that keeps no snapshots, an opted-in request without a pin reads current state
+    /// and is stamped with the execution watermark.
+    #[test]
+    fn opted_in_legacy_read_without_snapshots_reads_live_state() {
+        let (store, service) = TestStateStore::open(0);
+        let parent = test_object_id(0xAA);
+        let field_id = test_object_id(0x01);
+        store.put_object(make_dynamic_field_u64(parent, field_id, 1, 7, 111));
+
+        let mut request = ListDynamicFieldsRequest::default();
+        request.parent = Some(parent.to_string());
+        request.read_mask = Some(FieldMask::from_str("field_id,field_object.version"));
+        let admitted = admitted_at(3);
+        let response = list_dynamic_fields(&service, request, Some(admitted.clone())).unwrap();
+        assert_eq!(field_version(&response, field_id), 1);
+        assert_eq!(admitted.response.checkpoint(), None);
     }
 }

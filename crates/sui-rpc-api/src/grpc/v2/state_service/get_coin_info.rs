@@ -4,6 +4,7 @@
 use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::indexes_disabled;
 use sui_rpc::proto::sui::rpc::v2::CoinTreasury;
 use sui_rpc::proto::sui::rpc::v2::GetCoinInfoRequest;
@@ -42,10 +43,13 @@ impl From<CoinNotFoundError> for crate::RpcError {
     }
 }
 
+/// `admitted` is what the wait layer admitted the request at, if it did. The coin registry,
+/// metadata and treasury objects are read at their latest versions, which is live state.
 #[tracing::instrument(skip(service))]
 pub fn get_coin_info(
     service: &RpcService,
     request: GetCoinInfoRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<GetCoinInfoResponse> {
     let indexes = service
         .reader
@@ -61,6 +65,10 @@ pub fn get_coin_info(
     })?;
 
     let core_coin_type = struct_tag_sdk_to_core(coin_type.clone())?;
+
+    if let Some(admitted) = &admitted {
+        admitted.response.read_live_state();
+    }
 
     match get_coin_info_from_registry(service, &coin_type, &core_coin_type) {
         Ok(Some(response)) => Ok(response),
@@ -305,4 +313,28 @@ fn get_treasury_cap_info(
             coin_treasury.supply_state = Some(supply_state.into());
             coin_treasury
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grpc::v2::state_service::test_support::TestStateStore;
+    use crate::grpc::v2::state_service::test_support::admitted_at;
+
+    /// Coin info is read from live state, so an opted-in answer, `NOT_FOUND` included, is
+    /// stamped with the execution watermark. A request without the header gets the same answer.
+    #[test]
+    fn opted_in_get_coin_info_reads_live_state() {
+        let (_store, service) = TestStateStore::open(5);
+        let mut request = GetCoinInfoRequest::default();
+        request.coin_type = Some("0x2::c::Unknown".to_owned());
+
+        let admitted = admitted_at(3);
+        let err = get_coin_info(&service, request.clone(), Some(admitted.clone())).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(admitted.response.checkpoint(), None);
+
+        let err = get_coin_info(&service, request, None).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
 }

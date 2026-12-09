@@ -7,6 +7,7 @@ use crate::ErrorReason;
 use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::indexes_disabled;
 use bytes::Bytes;
 use move_core_types::language_storage::StructTag;
@@ -19,7 +20,7 @@ use sui_sdk_types::Address;
 use sui_types::base_types::SuiAddress;
 use sui_types::storage::RpcIndexes;
 
-use super::checkpoint::resolve_pinned;
+use super::checkpoint::resolve_state_read;
 use super::cursor::StateCursor;
 use super::cursor::StateCursorKey;
 use super::cursor::decode_page_token;
@@ -29,10 +30,12 @@ use super::cursor::wrong_cursor_scope;
 const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 1000;
 
+/// `admitted` is what the wait layer admitted the request at, if it did.
 #[tracing::instrument(skip(service))]
 pub fn list_balances(
     service: &RpcService,
     request: ListBalancesRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<ListBalancesResponse> {
     let reader = service.reader.inner();
     let current_indexes = reader.indexes().ok_or_else(indexes_disabled)?;
@@ -101,9 +104,10 @@ pub fn list_balances(
             (pin, lower, Bound::Unbounded, false, page_size, None)
         };
 
-    let pinned = pin
-        .map(|pin| resolve_pinned(reader.as_ref(), pin, false))
-        .transpose()?;
+    let pinned = resolve_state_read(reader.as_ref(), pin, admitted.as_ref(), false)?;
+    // A request without a pin pages with the legacy token even when it reads the newest
+    // snapshot, so a later page sent without `x-sui-min-checkpoint` resumes in current state.
+    let cursor_checkpoint = pin.and(pinned.as_ref().map(|pinned| pinned.checkpoint));
     let indexes: &dyn RpcIndexes = pinned
         .as_ref()
         .map_or(current_indexes, |p| p.indexes.as_ref());
@@ -132,11 +136,11 @@ pub fn list_balances(
         response
             .balances
             .push(super::get_balance::render_balance(&coin_type, balance_info));
-        if let Some(pinned) = &pinned {
+        if let Some(checkpoint) = cursor_checkpoint {
             if exhausted_end_reason.is_some() {
                 response.cursors.push(
                     StateCursor {
-                        checkpoint: pinned.checkpoint,
+                        checkpoint,
                         key: StateCursorKey::Balances {
                             owner: owner_sui,
                             coin_type,
@@ -158,9 +162,9 @@ pub fn list_balances(
         };
         response.end = Some(QueryEnd::default().with_reason(end_reason));
     } else if let Some((next_coin_type, _)) = next_row {
-        response.next_page_token = Some(match &pinned {
-            Some(pinned) => StateCursor {
-                checkpoint: pinned.checkpoint,
+        response.next_page_token = Some(match cursor_checkpoint {
+            Some(checkpoint) => StateCursor {
+                checkpoint,
                 key: StateCursorKey::Balances {
                     owner: owner_sui,
                     coin_type: last_coin_type.expect("limit >= 1"),
@@ -194,8 +198,91 @@ mod tests {
 
     use super::*;
     use crate::grpc::v2::state_service::test_support::TestStateStore;
+    use crate::grpc::v2::state_service::test_support::admitted_at;
     use crate::grpc::v2::state_service::test_support::struct_tag;
     use crate::grpc::v2::state_service::test_support::test_address;
+
+    fn coin_types(response: &ListBalancesResponse) -> Vec<&str> {
+        response
+            .balances
+            .iter()
+            .map(|balance| balance.coin_type())
+            .collect()
+    }
+
+    /// A request with `x-sui-min-checkpoint` and no pin reads the newest snapshot, is stamped
+    /// with it, and pages with the legacy token, which a request without the header resumes.
+    #[test]
+    fn opted_in_legacy_read_serves_newest_snapshot_with_legacy_token() {
+        let (store, service) = TestStateStore::open(5);
+        let owner = test_address(1);
+        for name in ["A", "B", "C"] {
+            store.add_balance(owner, struct_tag(&format!("0x2::c::{name}")), 10, 0);
+        }
+        store.take_snapshot(7);
+        // Coin D and more of A are committed after snapshot 7.
+        store.add_balance(owner, struct_tag("0x2::c::D"), 10, 0);
+        store.add_balance(owner, struct_tag("0x2::c::A"), 5, 0);
+
+        let mut request = ListBalancesRequest::default();
+        request.owner = Some(owner.to_string());
+
+        let current = list_balances(&service, request.clone(), None).unwrap();
+        assert_eq!(current.balances.len(), 4);
+        assert_eq!(current.balances[0].balance(), 15);
+
+        let admitted = admitted_at(6);
+        let snapshot = list_balances(&service, request.clone(), Some(admitted.clone())).unwrap();
+        assert_eq!(coin_types(&snapshot).len(), 3);
+        assert!(!coin_types(&snapshot).iter().any(|t| t.ends_with("::D")));
+        assert_eq!(snapshot.balances[0].balance(), 10);
+        assert_eq!(admitted.response.checkpoint(), Some(7));
+
+        let mut first_page = request.clone();
+        first_page.page_size = Some(2);
+        let admitted = admitted_at(6);
+        let page1 = list_balances(&service, first_page, Some(admitted.clone())).unwrap();
+        assert_eq!(page1.balances.len(), 2);
+        assert!(page1.cursors.is_empty());
+        assert!(page1.end.is_none());
+        assert_eq!(admitted.response.checkpoint(), Some(7));
+        let token = page1.next_page_token.unwrap();
+        assert!(bcs::from_bytes::<LegacyPageToken>(&token).is_ok());
+
+        // Without the header, the next page reads current state from the token's position.
+        let mut next_page = request.clone();
+        next_page.page_token = Some(token);
+        let page2 = list_balances(&service, next_page, None).unwrap();
+        let next_types = coin_types(&page2);
+        assert_eq!(next_types.len(), 2);
+        assert!(next_types[0].ends_with("::C"));
+        assert!(next_types[1].ends_with("::D"));
+
+        // An explicit checkpoint is served and stamped as requested.
+        store.take_snapshot(8);
+        let mut at_7 = request;
+        at_7.at_checkpoint = Some(7);
+        let admitted = admitted_at(6);
+        let pinned = list_balances(&service, at_7, Some(admitted.clone())).unwrap();
+        assert_eq!(pinned.balances.len(), 3);
+        assert_eq!(admitted.response.checkpoint(), Some(7));
+    }
+
+    /// On a node that keeps no snapshots, an opted-in request without a pin reads current state
+    /// and is stamped with the execution watermark.
+    #[test]
+    fn opted_in_legacy_read_without_snapshots_reads_live_state() {
+        let (store, service) = TestStateStore::open(0);
+        let owner = test_address(1);
+        store.add_balance(owner, struct_tag("0x2::c::A"), 10, 0);
+
+        let mut request = ListBalancesRequest::default();
+        request.owner = Some(owner.to_string());
+        let admitted = admitted_at(3);
+        let response = list_balances(&service, request, Some(admitted.clone())).unwrap();
+        assert_eq!(response.balances.len(), 1);
+        assert_eq!(admitted.response.checkpoint(), None);
+    }
 
     #[test]
     fn cursor_paging_directions_bounds_and_checkpoint_pinning() {
@@ -214,7 +301,7 @@ mod tests {
         let mut req1 = ListBalancesRequest::default();
         req1.owner = Some(owner.to_string());
         req1.options = Some(opts);
-        let page1 = list_balances(&service, req1).unwrap();
+        let page1 = list_balances(&service, req1, None).unwrap();
         assert!(page1.next_page_token.is_none());
         assert_eq!(page1.balances.len(), 2);
         assert_eq!(page1.cursors.len(), 2);
@@ -232,7 +319,7 @@ mod tests {
         let mut req2 = ListBalancesRequest::default();
         req2.owner = Some(owner.to_string());
         req2.options = Some(opts2);
-        let page2 = list_balances(&service, req2).unwrap();
+        let page2 = list_balances(&service, req2, None).unwrap();
         assert_eq!(page2.balances.len(), 2);
         assert_eq!(page2.end.unwrap().reason(), QueryEndReason::CheckpointBound);
         let all_asc: Vec<_> = page1
@@ -254,7 +341,7 @@ mod tests {
         req_desc.owner = Some(owner.to_string());
         req_desc.at_checkpoint = Some(10);
         req_desc.options = Some(desc_opts);
-        let desc = list_balances(&service, req_desc).unwrap();
+        let desc = list_balances(&service, req_desc, None).unwrap();
         assert_eq!(desc.end.unwrap().reason(), QueryEndReason::CheckpointBound);
         let desc_items: Vec<_> = desc
             .balances
@@ -272,7 +359,7 @@ mod tests {
         let mut req_ba = ListBalancesRequest::default();
         req_ba.owner = Some(owner.to_string());
         req_ba.options = Some(bounded_asc);
-        let ba = list_balances(&service, req_ba).unwrap();
+        let ba = list_balances(&service, req_ba, None).unwrap();
         assert_eq!(ba.balances.len(), 2);
         assert_eq!(ba.end.unwrap().reason(), QueryEndReason::CursorBound);
 
@@ -283,7 +370,7 @@ mod tests {
         let mut req_bd = ListBalancesRequest::default();
         req_bd.owner = Some(owner.to_string());
         req_bd.options = Some(bounded_desc);
-        let bd = list_balances(&service, req_bd).unwrap();
+        let bd = list_balances(&service, req_bd, None).unwrap();
         assert_eq!(bd.balances.len(), 2);
         assert_eq!(bd.end.unwrap().reason(), QueryEndReason::CursorBound);
         assert_eq!(bd.balances[0].coin_type(), ba.balances[1].coin_type());
@@ -295,7 +382,9 @@ mod tests {
         mixed_size.page_size = Some(1);
         mixed_size.options = Some(QueryOptions::default());
         assert_eq!(
-            list_balances(&service, mixed_size).unwrap_err().code(),
+            list_balances(&service, mixed_size, None)
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
 
@@ -304,7 +393,9 @@ mod tests {
         mixed_token.page_token = Some(page1.cursors[0].clone());
         mixed_token.options = Some(QueryOptions::default());
         assert_eq!(
-            list_balances(&service, mixed_token).unwrap_err().code(),
+            list_balances(&service, mixed_token, None)
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
         // Cursor for another owner fails with INVALID_ARGUMENT.
@@ -314,7 +405,9 @@ mod tests {
         wrong_owner.owner = Some(test_address(2).to_string());
         wrong_owner.options = Some(wrong_owner_opts);
         assert_eq!(
-            list_balances(&service, wrong_owner).unwrap_err().code(),
+            list_balances(&service, wrong_owner, None)
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
     }
@@ -332,7 +425,7 @@ mod tests {
         let mut r1 = ListBalancesRequest::default();
         r1.owner = Some(owner.to_string());
         r1.page_size = Some(1);
-        let p1 = list_balances(&service, r1).unwrap();
+        let p1 = list_balances(&service, r1, None).unwrap();
         assert!(p1.end.is_none());
         assert!(p1.cursors.is_empty());
         let legacy_tok = p1.next_page_token.unwrap();
@@ -344,7 +437,7 @@ mod tests {
         let mut r2 = ListBalancesRequest::default();
         r2.owner = Some(owner.to_string());
         r2.page_token = Some(legacy_tok);
-        let p2 = list_balances(&service, r2).unwrap();
+        let p2 = list_balances(&service, r2, None).unwrap();
         assert_eq!(p2.balances.len(), 3);
 
         // Pinned legacy request (`at_checkpoint = 5`) emits CursorToken and stays at 5.
@@ -352,14 +445,14 @@ mod tests {
         pr1.owner = Some(owner.to_string());
         pr1.page_size = Some(1);
         pr1.at_checkpoint = Some(5);
-        let pp1 = list_balances(&service, pr1).unwrap();
+        let pp1 = list_balances(&service, pr1, None).unwrap();
         let pinned_tok = pp1.next_page_token.unwrap();
         assert!(bcs::from_bytes::<LegacyPageToken>(&pinned_tok).is_err());
 
         let mut pr2 = ListBalancesRequest::default();
         pr2.owner = Some(owner.to_string());
         pr2.page_token = Some(pinned_tok.clone());
-        let pp2 = list_balances(&service, pr2).unwrap();
+        let pp2 = list_balances(&service, pr2, None).unwrap();
         assert_eq!(pp2.balances.len(), 2); // B and C only, not D
 
         // Mismatched `at_checkpoint` vs pinned token -> INVALID_ARGUMENT.
@@ -368,7 +461,7 @@ mod tests {
         mismatch.at_checkpoint = Some(6);
         mismatch.page_token = Some(pinned_tok);
         assert_eq!(
-            list_balances(&service, mismatch).unwrap_err().code(),
+            list_balances(&service, mismatch, None).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
     }
@@ -398,7 +491,7 @@ mod tests {
         r1.owner = Some(owner.to_string());
         r1.at_checkpoint = Some(10);
         r1.options = Some(opts1);
-        let p1 = list_balances(&service, r1).unwrap();
+        let p1 = list_balances(&service, r1, None).unwrap();
         assert_eq!(p1.balances.len(), 1);
         assert_eq!(p1.balances[0].coin_type(), a.to_canonical_string(true));
         assert_eq!(p1.end.unwrap().reason(), QueryEndReason::ItemLimit);
@@ -409,7 +502,7 @@ mod tests {
         let mut r2 = ListBalancesRequest::default();
         r2.owner = Some(owner.to_string());
         r2.options = Some(opts2);
-        let p2 = list_balances(&service, r2).unwrap();
+        let p2 = list_balances(&service, r2, None).unwrap();
         assert_eq!(p2.balances.len(), 1);
         assert_eq!(p2.balances[0].coin_type(), c.to_canonical_string(true));
         assert_eq!(p2.balances[0].address_balance(), 200);
@@ -421,7 +514,7 @@ mod tests {
         let mut r3 = ListBalancesRequest::default();
         r3.owner = Some(owner.to_string());
         r3.options = Some(opts3);
-        let p3 = list_balances(&service, r3).unwrap();
+        let p3 = list_balances(&service, r3, None).unwrap();
         assert!(p3.balances.is_empty());
         assert_eq!(p3.end.unwrap().reason(), QueryEndReason::CheckpointBound);
 
@@ -433,7 +526,7 @@ mod tests {
         dr1.owner = Some(owner.to_string());
         dr1.at_checkpoint = Some(10);
         dr1.options = Some(d_opts1);
-        let dp1 = list_balances(&service, dr1).unwrap();
+        let dp1 = list_balances(&service, dr1, None).unwrap();
         assert_eq!(dp1.balances.len(), 1);
         assert_eq!(dp1.balances[0].coin_type(), c.to_canonical_string(true));
         assert_eq!(dp1.end.unwrap().reason(), QueryEndReason::ItemLimit);
@@ -445,7 +538,7 @@ mod tests {
         let mut dr2 = ListBalancesRequest::default();
         dr2.owner = Some(owner.to_string());
         dr2.options = Some(d_opts2);
-        let dp2 = list_balances(&service, dr2).unwrap();
+        let dp2 = list_balances(&service, dr2, None).unwrap();
         assert_eq!(dp2.balances.len(), 1);
         assert_eq!(dp2.balances[0].coin_type(), a.to_canonical_string(true));
         assert_eq!(dp2.end.unwrap().reason(), QueryEndReason::ItemLimit);
@@ -456,7 +549,7 @@ mod tests {
             lr1.owner = Some(owner.to_string());
             lr1.page_size = Some(1);
             lr1.at_checkpoint = at_cp;
-            let lp1 = list_balances(&service, lr1).unwrap();
+            let lp1 = list_balances(&service, lr1, None).unwrap();
             assert_eq!(lp1.balances.len(), 1);
             assert_eq!(lp1.balances[0].coin_type(), a.to_canonical_string(true));
             let tok = lp1.next_page_token.expect("C still remains");
@@ -465,7 +558,7 @@ mod tests {
             lr2.owner = Some(owner.to_string());
             lr2.page_size = Some(1);
             lr2.page_token = Some(tok);
-            let lp2 = list_balances(&service, lr2).unwrap();
+            let lp2 = list_balances(&service, lr2, None).unwrap();
             assert_eq!(lp2.balances.len(), 1);
             assert_eq!(lp2.balances[0].coin_type(), c.to_canonical_string(true));
             assert!(lp2.next_page_token.is_none());

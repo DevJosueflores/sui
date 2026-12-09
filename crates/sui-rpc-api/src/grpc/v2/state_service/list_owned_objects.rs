@@ -30,9 +30,11 @@ use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::render::RenderContext;
+use crate::monotonic_read::AdmittedFloor;
+use crate::reader::DisplayReads;
 use crate::reader::indexes_disabled;
 
-use super::checkpoint::resolve_pinned;
+use super::checkpoint::resolve_state_read;
 use super::cursor::StateCursor;
 use super::cursor::StateCursorKey;
 use super::cursor::decode_page_token;
@@ -47,10 +49,12 @@ const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE_BYTES: usize = 512 * 1024; // 512KiB
 const READ_MASK_DEFAULT: &str = crate::read_mask_defaults::OWNED_OBJECT;
 
+/// `admitted` is what the wait layer admitted the request at, if it did.
 #[tracing::instrument(skip(service))]
 pub fn list_owned_objects(
     service: &RpcService,
     request: ListOwnedObjectsRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<ListOwnedObjectsResponse> {
     let reader = service.reader.inner();
     let current_indexes = reader.indexes().ok_or_else(indexes_disabled)?;
@@ -181,9 +185,10 @@ pub fn list_owned_objects(
             )
         };
 
-    let pinned = pin
-        .map(|pin| resolve_pinned(reader.as_ref(), pin, true))
-        .transpose()?;
+    let pinned = resolve_state_read(reader.as_ref(), pin, admitted.as_ref(), true)?;
+    // A request without a pin pages with the legacy token even when it reads the newest
+    // snapshot, so a later page sent without `x-sui-min-checkpoint` resumes in current state.
+    let cursor_checkpoint = pin.and(pinned.as_ref().map(|pinned| pinned.checkpoint));
     let indexes: &dyn RpcIndexes = pinned
         .as_ref()
         .map_or(current_indexes, |p| p.indexes.as_ref());
@@ -195,7 +200,10 @@ pub fn list_owned_objects(
     } else {
         Vec::new()
     };
-    let render_context = RenderContext::empty(&service.reader);
+    let render_context = RenderContext::empty(
+        &service.reader,
+        DisplayReads::for_response(admitted.as_ref()),
+    );
     let mut size_bytes = 0;
     let mut hit_limit = false;
     let mut last_key: Option<OwnedObjectKey> = None;
@@ -228,7 +236,7 @@ pub fn list_owned_objects(
             owned_object_to_proto(&object_info, &read_mask)
         };
 
-        if let Some(pinned) = &pinned {
+        if let Some(checkpoint) = cursor_checkpoint {
             let key = OwnedObjectKey {
                 object_type: object_info.object_type,
                 balance: object_info.balance,
@@ -236,7 +244,7 @@ pub fn list_owned_objects(
             };
             if exhausted_end_reason.is_some() {
                 let cursor = StateCursor {
-                    checkpoint: pinned.checkpoint,
+                    checkpoint,
                     key: StateCursorKey::OwnedObjects { owner, key },
                 }
                 .encode();
@@ -280,9 +288,9 @@ pub fn list_owned_objects(
         message.cursors = cursors;
         message.end = Some(QueryEnd::default().with_reason(end_reason));
     } else if let Some(next_row) = next_row {
-        message.next_page_token = Some(match &pinned {
-            Some(pinned) => StateCursor {
-                checkpoint: pinned.checkpoint,
+        message.next_page_token = Some(match cursor_checkpoint {
+            Some(checkpoint) => StateCursor {
+                checkpoint,
                 key: StateCursorKey::OwnedObjects {
                     owner,
                     key: last_key.expect("next row only peeked after non-empty page"),
@@ -403,10 +411,12 @@ mod tests {
     use sui_rpc::proto::sui::rpc::v2::QueryOptions;
     use sui_types::base_types::ObjectID;
     use sui_types::base_types::SequenceNumber;
+    use sui_types::base_types::SuiAddress;
     use sui_types::object::Owner;
 
     use super::*;
     use crate::grpc::v2::state_service::test_support::TestStateStore;
+    use crate::grpc::v2::state_service::test_support::admitted_at;
     use crate::grpc::v2::state_service::test_support::dummy_struct_bytes;
     use crate::grpc::v2::state_service::test_support::make_coin_object;
     use crate::grpc::v2::state_service::test_support::make_struct_object;
@@ -471,7 +481,7 @@ mod tests {
         req.owner = Some(alice.to_string());
         req.object_type = Some("0x1".to_owned());
         req.options = Some(QueryOptions::default());
-        let resp = list_owned_objects(&service, req).unwrap();
+        let resp = list_owned_objects(&service, req, None).unwrap();
         assert_eq!(resp.objects.len(), 2);
 
         // Module-level object_type `"0x1::mod_a"` matches only id 1.
@@ -479,7 +489,7 @@ mod tests {
         req_mod.owner = Some(alice.to_string());
         req_mod.object_type = Some("0x1::mod_a".to_owned());
         req_mod.options = Some(QueryOptions::default());
-        let resp_mod = list_owned_objects(&service, req_mod).unwrap();
+        let resp_mod = list_owned_objects(&service, req_mod, None).unwrap();
         assert_eq!(resp_mod.objects.len(), 1);
         assert_eq!(
             resp_mod.objects[0].object_id(),
@@ -492,7 +502,7 @@ mod tests {
         req_obj.owner = Some(parent.to_string());
         req_obj.object_type = Some("0x1::mod_a::Foo".to_owned());
         req_obj.options = Some(QueryOptions::default());
-        let resp_obj = list_owned_objects(&service, req_obj).unwrap();
+        let resp_obj = list_owned_objects(&service, req_obj, None).unwrap();
         assert_eq!(resp_obj.objects.len(), 1);
         assert_eq!(
             resp_obj.objects[0].object_id(),
@@ -504,7 +514,7 @@ mod tests {
             let mut req = ListOwnedObjectsRequest::default();
             req.owner_kind = Some(kind as i32);
             req.options = Some(QueryOptions::default());
-            let resp = list_owned_objects(&service, req).unwrap();
+            let resp = list_owned_objects(&service, req, None).unwrap();
             assert_eq!(resp.objects.len(), 1);
             assert_eq!(
                 resp.objects[0].object_id(),
@@ -517,7 +527,7 @@ mod tests {
             bad.owner = Some(alice.to_string());
             bad.options = Some(QueryOptions::default());
             assert_eq!(
-                list_owned_objects(&service, bad).unwrap_err().code(),
+                list_owned_objects(&service, bad, None).unwrap_err().code(),
                 tonic::Code::InvalidArgument
             );
 
@@ -525,7 +535,9 @@ mod tests {
             let mut unpinned = ListOwnedObjectsRequest::default();
             unpinned.owner_kind = Some(kind as i32);
             assert_eq!(
-                list_owned_objects(&service, unpinned).unwrap_err().code(),
+                list_owned_objects(&service, unpinned, None)
+                    .unwrap_err()
+                    .code(),
                 tonic::Code::InvalidArgument
             );
         }
@@ -541,7 +553,7 @@ mod tests {
             bad.owner = Some(alice.to_string());
             bad.options = Some(QueryOptions::default());
             assert_eq!(
-                list_owned_objects(&service, bad).unwrap_err().code(),
+                list_owned_objects(&service, bad, None).unwrap_err().code(),
                 tonic::Code::InvalidArgument
             );
         }
@@ -569,7 +581,7 @@ mod tests {
         asc.owner = Some(alice.to_string());
         asc.read_mask = Some(FieldMask::from_str("object_id,balance"));
         asc.options = Some(QueryOptions::default());
-        let asc_resp = list_owned_objects(&service, asc).unwrap();
+        let asc_resp = list_owned_objects(&service, asc, None).unwrap();
         let asc_bals: Vec<_> = asc_resp.objects.iter().map(|o| o.balance()).collect();
         assert_eq!(asc_bals, vec![500, 200, 100]);
         assert_eq!(
@@ -584,7 +596,7 @@ mod tests {
         desc.owner = Some(alice.to_string());
         desc.read_mask = Some(FieldMask::from_str("object_id,balance"));
         desc.options = Some(desc_opts);
-        let desc_resp = list_owned_objects(&service, desc).unwrap();
+        let desc_resp = list_owned_objects(&service, desc, None).unwrap();
         let desc_bals: Vec<_> = desc_resp.objects.iter().map(|o| o.balance()).collect();
         assert_eq!(desc_bals, vec![100, 200, 500]);
 
@@ -610,7 +622,7 @@ mod tests {
         size_req.owner = Some(big_owner.to_string());
         size_req.read_mask = Some(FieldMask::from_str("object_id,contents"));
         size_req.options = Some(size_opts);
-        let size_resp = list_owned_objects(&service, size_req).unwrap();
+        let size_resp = list_owned_objects(&service, size_req, None).unwrap();
         assert!(size_resp.objects.len() < 3);
         assert_eq!(size_resp.end.unwrap().reason(), QueryEndReason::ItemLimit);
     }
@@ -646,7 +658,7 @@ mod tests {
         req5.at_checkpoint = Some(5);
         req5.read_mask = Some(FieldMask::from_str("object_id,version,digest,balance"));
         req5.options = Some(QueryOptions::default());
-        let resp5 = list_owned_objects(&service, req5.clone()).unwrap();
+        let resp5 = list_owned_objects(&service, req5.clone(), None).unwrap();
         assert_eq!(resp5.objects.len(), 1);
         assert_eq!(resp5.objects[0].version(), 1);
         assert_eq!(resp5.objects[0].balance(), 50);
@@ -654,7 +666,7 @@ mod tests {
         // Drop version 1 from object store: pinned read at 5 fails with pruning_race (never skips).
         store.drop_object_version(id, SequenceNumber::from_u64(1));
         assert_refusal(
-            list_owned_objects(&service, req5.clone()).unwrap_err(),
+            list_owned_objects(&service, req5.clone(), None).unwrap_err(),
             tonic::Code::Unavailable,
             ErrorReason::NotReady,
             "pruning_race",
@@ -663,7 +675,7 @@ mod tests {
         // Once object pruning floor advances past 5 (lowest_available_objects = 7 -> floor 6),
         // explicit checkpoint 5 fails with BELOW_EARLIEST_AVAILABLE (floor 6).
         store.set_lowest_available_objects(7);
-        assert_below_serving_floor_error(list_owned_objects(&service, req5).unwrap_err(), 6);
+        assert_below_serving_floor_error(list_owned_objects(&service, req5, None).unwrap_err(), 6);
 
         // Unpinned current-state read skips missing object version rather than failing.
         store.set_lowest_available_objects(0);
@@ -671,7 +683,99 @@ mod tests {
         let mut current = ListOwnedObjectsRequest::default();
         current.owner = Some(alice.to_string());
         current.read_mask = Some(FieldMask::from_str("object_id,version,digest"));
-        let current_resp = list_owned_objects(&service, current).unwrap();
+        let current_resp = list_owned_objects(&service, current, None).unwrap();
         assert!(current_resp.objects.is_empty());
+    }
+
+    fn put_owned(store: &TestStateStore, owner: SuiAddress, byte: u8) {
+        store.put_object(make_struct_object(
+            test_object_id(byte),
+            1,
+            Owner::AddressOwner(owner),
+            struct_tag("0x1::m::Foo"),
+            dummy_struct_bytes(test_object_id(byte), byte.into()),
+        ));
+    }
+
+    fn ids(response: &ListOwnedObjectsResponse) -> Vec<String> {
+        response
+            .objects
+            .iter()
+            .map(|object| object.object_id().to_owned())
+            .collect()
+    }
+
+    fn id(byte: u8) -> String {
+        test_object_id(byte).to_canonical_string(true)
+    }
+
+    /// A request with `x-sui-min-checkpoint` and no pin reads the newest snapshot, is stamped
+    /// with it, and pages with the legacy token, which a request without the header resumes.
+    #[test]
+    fn opted_in_legacy_read_serves_newest_snapshot_with_legacy_token() {
+        let (store, service) = TestStateStore::open(5);
+        let alice = test_address(0x10);
+        for byte in 1..=3 {
+            put_owned(&store, alice, byte);
+        }
+        store.take_snapshot(7);
+        // Object 4 is committed after snapshot 7.
+        put_owned(&store, alice, 4);
+
+        let mut request = ListOwnedObjectsRequest::default();
+        request.owner = Some(alice.to_string());
+
+        let current = list_owned_objects(&service, request.clone(), None).unwrap();
+        assert_eq!(ids(&current), [1, 2, 3, 4].map(id));
+
+        let admitted = admitted_at(6);
+        let snapshot =
+            list_owned_objects(&service, request.clone(), Some(admitted.clone())).unwrap();
+        assert_eq!(ids(&snapshot), [1, 2, 3].map(id));
+        assert_eq!(admitted.response.checkpoint(), Some(7));
+
+        let mut first_page = request.clone();
+        first_page.page_size = Some(2);
+        let admitted = admitted_at(6);
+        let page1 = list_owned_objects(&service, first_page, Some(admitted.clone())).unwrap();
+        assert_eq!(ids(&page1), [1, 2].map(id));
+        assert!(page1.cursors.is_empty());
+        assert!(page1.end.is_none());
+        assert_eq!(admitted.response.checkpoint(), Some(7));
+        let token = page1.next_page_token.unwrap();
+        assert!(bcs::from_bytes::<LegacyPageToken>(&token).is_ok());
+
+        // Without the header, the next page reads current state from the token's position.
+        let mut next_page = request.clone();
+        next_page.page_token = Some(token);
+        let page2 = list_owned_objects(&service, next_page, None).unwrap();
+        assert_eq!(ids(&page2), [3, 4].map(id));
+        assert!(page2.next_page_token.is_none());
+
+        // An explicit checkpoint below the newest snapshot is served and stamped as requested.
+        store.take_snapshot(8);
+        let mut at_7 = request;
+        at_7.at_checkpoint = Some(7);
+        let admitted = admitted_at(6);
+        let pinned = list_owned_objects(&service, at_7, Some(admitted.clone())).unwrap();
+        assert_eq!(ids(&pinned), [1, 2, 3].map(id));
+        assert_eq!(admitted.response.checkpoint(), Some(7));
+    }
+
+    /// On a node that keeps no snapshots, an opted-in request without a pin reads current state
+    /// and is stamped with the execution watermark.
+    #[test]
+    fn opted_in_legacy_read_without_snapshots_reads_live_state() {
+        let (store, service) = TestStateStore::open(0);
+        let alice = test_address(0x10);
+        put_owned(&store, alice, 1);
+        put_owned(&store, alice, 2);
+
+        let mut request = ListOwnedObjectsRequest::default();
+        request.owner = Some(alice.to_string());
+        let admitted = admitted_at(3);
+        let response = list_owned_objects(&service, request, Some(admitted.clone())).unwrap();
+        assert_eq!(ids(&response), [1, 2].map(id));
+        assert_eq!(admitted.response.checkpoint(), None);
     }
 }

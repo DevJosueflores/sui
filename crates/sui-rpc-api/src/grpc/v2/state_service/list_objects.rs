@@ -13,6 +13,8 @@ use crate::grpc::v2::ledger_service::chunked_scan::ScanChunkDone;
 use crate::grpc::v2::ledger_service::chunked_scan::cancelled;
 use crate::grpc::v2::ledger_service::chunked_scan::spawn_list_chunk;
 use crate::grpc::v2::render::RenderContext;
+use crate::monotonic_read::AdmittedFloor;
+use crate::reader::DisplayReads;
 use crate::reader::indexes_disabled;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -39,6 +41,7 @@ use sui_types::storage::RpcStateReader;
 use super::checkpoint::PinSource;
 use super::checkpoint::PinnedStateRead;
 use super::checkpoint::resolve_pinned;
+use super::checkpoint::resolve_state_read;
 use super::cursor::StateCursor;
 use super::cursor::StateCursorKey;
 use super::cursor::parse_query_options;
@@ -53,16 +56,17 @@ const MAX_PAGE_SIZE: usize = 1000;
 const CHUNK_SIZE: usize = 64;
 const READ_MASK_DEFAULT: &str = crate::read_mask_defaults::OWNED_OBJECT;
 
+/// `admitted` is what the wait layer admitted the request at, if it did. For a request it
+/// admitted, the snapshot is resolved before the stream is returned, because the wait layer
+/// stamps the answer when the handler returns, before any chunk runs.
 #[tracing::instrument(skip(service))]
 pub(super) async fn list_objects(
     service: RpcService,
     request: ListObjectsRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<BoxStream<'static, Result<ListObjectsResponse>>> {
-    service
-        .reader
-        .inner()
-        .indexes()
-        .ok_or_else(indexes_disabled)?;
+    let reader = service.reader.inner();
+    reader.indexes().ok_or_else(indexes_disabled)?;
     let owner = match (request.owner_kind, request.owner.as_deref()) {
         (None, None) => None,
         (owner_kind, owner) => Some(parse_owner(owner_kind, owner)?),
@@ -141,12 +145,28 @@ pub(super) async fn list_objects(
             )
         }
     };
-    let initial_state = ObjectsScanState::Init { pin, bounds };
+    let (initial_state, display_reads) = match &admitted {
+        Some(admitted) => {
+            let pinned = resolve_state_read(reader.as_ref(), Some(pin), Some(admitted), true)?
+                .expect("a read with a pin resolves a snapshot");
+            // Every item of the stream renders its Display at the stamp.
+            let display_reads = Arc::new(DisplayReads::for_response(Some(admitted)));
+            (
+                ObjectsScanState::Continue {
+                    pinned: Arc::new(pinned),
+                    bounds,
+                },
+                Some(display_reads),
+            )
+        }
+        None => (ObjectsScanState::Init { pin, bounds }, None),
+    };
     let stream = async_stream::try_stream! {
         let mut scan = ChunkedScan::new(initial_state, limit, CHUNK_SIZE, 0, move |state, args| {
             let service = service.clone();
             let filter = filter.clone();
             let read_mask = read_mask.clone();
+            let display_reads = display_reads.clone();
             spawn_list_chunk(None, move |_| {
                 read_chunk(
                     &service,
@@ -156,6 +176,7 @@ pub(super) async fn list_objects(
                     should_load,
                     descending,
                     exhausted_end_reason,
+                    display_reads.as_deref(),
                     args,
                 )
             })
@@ -198,6 +219,8 @@ enum ObjectsScanState {
 }
 type ObjectsChunkDone = ScanChunkDone<ObjectsScanState, ListObjectsResponse, QueryEndReason>;
 
+/// `display_reads` is the Display reads every chunk of the stream shares, or `None` for each
+/// chunk to read the newest versions on its own.
 #[allow(clippy::too_many_arguments)]
 fn read_chunk(
     service: &RpcService,
@@ -207,6 +230,7 @@ fn read_chunk(
     should_load: bool,
     descending: bool,
     exhausted_end_reason: QueryEndReason,
+    display_reads: Option<&DisplayReads>,
     args: ChunkArgs,
 ) -> Result<ObjectsChunkDone> {
     if args.cancel.is_cancelled() {
@@ -221,7 +245,10 @@ fn read_chunk(
         ObjectsScanState::Continue { pinned, bounds } => (pinned, bounds),
     };
 
-    let render_context = RenderContext::empty(&service.reader);
+    let render_context = match display_reads {
+        Some(display_reads) => RenderContext::shared(&service.reader, None, display_reads),
+        None => RenderContext::empty(&service.reader, DisplayReads::latest()),
+    };
     let mut items = match &mut bounds {
         ScanBounds::ByType { lower, upper } => {
             let iter = pinned.indexes.objects_by_type_iter(
@@ -437,6 +464,7 @@ mod tests {
 
     use super::*;
     use crate::grpc::v2::state_service::test_support::TestStateStore;
+    use crate::grpc::v2::state_service::test_support::admitted_at;
     use crate::grpc::v2::state_service::test_support::dummy_struct_bytes;
     use crate::grpc::v2::state_service::test_support::make_struct_object;
     use crate::grpc::v2::state_service::test_support::struct_tag;
@@ -461,8 +489,68 @@ mod tests {
         service: &RpcService,
         request: ListObjectsRequest,
     ) -> Result<Vec<ListObjectsResponse>> {
-        let stream = list_objects(service.clone(), request).await?;
+        let stream = list_objects(service.clone(), request, None).await?;
         stream.try_collect().await
+    }
+
+    /// An opted-in stream resolves its snapshot before the handler returns, so the stamp the
+    /// wait layer writes then covers every frame. A stream without the header resolves the
+    /// newest snapshot when its first chunk runs.
+    #[tokio::test]
+    async fn opted_in_stream_fixes_its_snapshot_before_it_returns() {
+        let (store, service) = TestStateStore::open(5);
+        let alice = test_address(1);
+        let put = |byte: u8| {
+            store.put_object(make_struct_object(
+                test_object_id(byte),
+                1,
+                Owner::AddressOwner(alice),
+                struct_tag("0x1::a::A"),
+                dummy_struct_bytes(test_object_id(byte), byte.into()),
+            ))
+        };
+        put(1);
+        store.take_snapshot(10);
+
+        let mut request = ListObjectsRequest::default();
+        request.owner = Some(alice.to_string());
+        request.read_mask = Some(FieldMask::from_str("object_id,version"));
+
+        let admitted = admitted_at(9);
+        let opted_in = list_objects(service.clone(), request.clone(), Some(admitted.clone()))
+            .await
+            .unwrap();
+        assert_eq!(admitted.response.checkpoint(), Some(10));
+        let without_header = list_objects(service.clone(), request.clone(), None)
+            .await
+            .unwrap();
+
+        // Snapshot 11 is taken after both handlers returned and before either stream runs.
+        put(2);
+        store.take_snapshot(11);
+
+        let frames: Vec<_> = opted_in.try_collect().await.unwrap();
+        assert_eq!(frames.len(), 2);
+        let cursor = frames[0].cursor.as_ref().unwrap();
+        assert_eq!(
+            StateCursor::decode("cursor", cursor).unwrap().checkpoint,
+            10
+        );
+        assert_eq!(admitted.response.checkpoint(), Some(10));
+
+        let frames: Vec<_> = without_header.try_collect().await.unwrap();
+        assert_eq!(frames.len(), 3);
+
+        // An explicit checkpoint is served and stamped as requested.
+        let mut at_10 = request;
+        at_10.at_checkpoint = Some(10);
+        let admitted = admitted_at(9);
+        let pinned = list_objects(service.clone(), at_10, Some(admitted.clone()))
+            .await
+            .unwrap();
+        assert_eq!(admitted.response.checkpoint(), Some(10));
+        let frames: Vec<_> = pinned.try_collect().await.unwrap();
+        assert_eq!(frames.len(), 2);
     }
 
     #[tokio::test]
@@ -599,7 +687,7 @@ mod tests {
         let mut req_wrong = ListObjectsRequest::default();
         req_wrong.options = Some(wrong_opts);
         assert_eq!(
-            list_objects(service.clone(), req_wrong)
+            list_objects(service.clone(), req_wrong, None)
                 .await
                 .err()
                 .unwrap()
@@ -612,7 +700,7 @@ mod tests {
         let mut req_race = ListObjectsRequest::default();
         req_race.at_checkpoint = Some(10);
         req_race.read_mask = Some(FieldMask::from_str("object_id,contents"));
-        let mut stream = list_objects(service.clone(), req_race).await.unwrap();
+        let mut stream = list_objects(service.clone(), req_race, None).await.unwrap();
         let mut stream_err = None;
         while let Some(item) = stream.next().await {
             match item {
@@ -720,6 +808,7 @@ mod tests {
             false,
             false,
             QueryEndReason::CheckpointBound,
+            None,
             ChunkArgs {
                 scan_budget: 0,
                 chunk_item_limit: CHUNK_SIZE,
@@ -923,7 +1012,7 @@ mod tests {
             req.owner_kind = owner_kind;
             req.owner = owner;
             assert_eq!(
-                list_objects(service.clone(), req)
+                list_objects(service.clone(), req, None)
                     .await
                     .err()
                     .unwrap()
@@ -971,7 +1060,7 @@ mod tests {
             req.owner = owner;
             req.options = Some(opts);
             assert_eq!(
-                list_objects(service.clone(), req)
+                list_objects(service.clone(), req, None)
                     .await
                     .err()
                     .unwrap()

@@ -15,6 +15,7 @@ use crate::Result;
 use crate::RpcError;
 use crate::ledger_history::query_options::above_latest_available;
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::NotReadyCause;
 use crate::reader::NotServedHereCause;
 use crate::reader::index_empty;
@@ -41,6 +42,15 @@ pub(super) enum PinSource {
 impl PinSource {
     fn is_explicit(self) -> bool {
         !matches!(self, Self::Latest)
+    }
+
+    /// The checkpoint the request names, with the request field that names it.
+    fn requested(self) -> Option<(u64, &'static str)> {
+        match self {
+            Self::AtCheckpoint(k) => Some((k, "at_checkpoint")),
+            Self::Cursor(k) => Some((k, "cursor")),
+            Self::Latest => None,
+        }
     }
 }
 
@@ -121,12 +131,49 @@ pub(super) fn resolve_pinned(
     source: PinSource,
     loads_objects: bool,
 ) -> Result<PinnedStateRead> {
-    let requested = match source {
-        PinSource::AtCheckpoint(k) => Some((k, "at_checkpoint")),
-        PinSource::Cursor(k) => Some((k, "cursor")),
-        PinSource::Latest => None,
+    let indexes = reader.indexes_at_checkpoint(source.requested().map(|(k, _)| k));
+    pin_indexes(reader, source, indexes, loads_objects)
+}
+
+/// The index snapshot a `StateService` read uses, or `None` for current state, and what the
+/// answer reads, recorded in `admitted`.
+///
+/// A read with a `pin` (`at_checkpoint`, a pinned page token or cursor, or `options`) reads the
+/// snapshot it names. A read without one reads current state, unless the wait layer admitted
+/// the request: then it reads the newest snapshot, so the answer holds nothing newer than its
+/// stamp, or current state on a node that keeps no snapshots, which stamps the answer with the
+/// execution watermark.
+pub(super) fn resolve_state_read(
+    reader: &dyn RpcStateReader,
+    pin: Option<PinSource>,
+    admitted: Option<&AdmittedFloor>,
+    loads_objects: bool,
+) -> Result<Option<PinnedStateRead>> {
+    let pinned = match (pin, admitted) {
+        (Some(pin), _) => resolve_pinned(reader, pin, loads_objects)?,
+        (None, None) => return Ok(None),
+        (None, Some(admitted)) => match reader.indexes_at_checkpoint(None) {
+            CheckpointIndexes::Disabled => {
+                admitted.response.read_live_state();
+                return Ok(None);
+            }
+            indexes => pin_indexes(reader, PinSource::Latest, indexes, loads_objects)?,
+        },
     };
-    match reader.indexes_at_checkpoint(requested.map(|(k, _)| k)) {
+    if let Some(admitted) = admitted {
+        admitted.response.served_at(pinned.checkpoint);
+    }
+    Ok(Some(pinned))
+}
+
+fn pin_indexes(
+    reader: &dyn RpcStateReader,
+    source: PinSource,
+    indexes: CheckpointIndexes,
+    loads_objects: bool,
+) -> Result<PinnedStateRead> {
+    let requested = source.requested();
+    match indexes {
         CheckpointIndexes::Disabled => Err(not_served_here(
             NotServedHereCause::DisabledByConfig,
             "checkpoint-pinned state reads are disabled on this server",

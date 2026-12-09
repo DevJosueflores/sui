@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::RpcService;
 use crate::grpc::v2::ledger_service::serve_list_stream;
+use crate::monotonic_read::admitted_floor;
 use sui_rpc::proto::sui::rpc::v2::BatchGetBalancesRequest;
 use sui_rpc::proto::sui::rpc::v2::BatchGetBalancesResponse;
 use sui_rpc::proto::sui::rpc::v2::GetBalanceRequest;
@@ -41,9 +42,10 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<ListDynamicFieldsRequest>,
     ) -> Result<tonic::Response<ListDynamicFieldsResponse>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
-            list_dynamic_fields::list_dynamic_fields(&service, request.into_inner())
+            list_dynamic_fields::list_dynamic_fields(&service, request.into_inner(), admitted)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("list_dynamic_fields task failed: {e}")))?
@@ -55,9 +57,10 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<ListOwnedObjectsRequest>,
     ) -> Result<tonic::Response<ListOwnedObjectsResponse>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
-            list_owned_objects::list_owned_objects(&service, request.into_inner())
+            list_owned_objects::list_owned_objects(&service, request.into_inner(), admitted)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("list_owned_objects task failed: {e}")))?
@@ -69,10 +72,11 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<ListObjectsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListObjectsResponse>>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         serve_list_stream(
             "list_objects",
             DEFAULT_LIST_OBJECTS_TIMEOUT,
-            list_objects::list_objects(self.clone(), request.into_inner()),
+            list_objects::list_objects(self.clone(), request.into_inner(), admitted),
         )
         .await
     }
@@ -81,7 +85,8 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<GetCoinInfoRequest>,
     ) -> Result<tonic::Response<GetCoinInfoResponse>, tonic::Status> {
-        get_coin_info::get_coin_info(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_coin_info::get_coin_info(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -90,7 +95,8 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<GetBalanceRequest>,
     ) -> Result<tonic::Response<GetBalanceResponse>, tonic::Status> {
-        get_balance::get_balance(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_balance::get_balance(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -99,9 +105,10 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<BatchGetBalancesRequest>,
     ) -> Result<tonic::Response<BatchGetBalancesResponse>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
-            get_balance::batch_get_balances(&service, request.into_inner())
+            get_balance::batch_get_balances(&service, request.into_inner(), admitted)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("batch_get_balances task failed: {e}")))?
@@ -113,9 +120,10 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<ListBalancesRequest>,
     ) -> Result<tonic::Response<ListBalancesResponse>, tonic::Status> {
+        let admitted = admitted_floor(&request);
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
-            list_balances::list_balances(&service, request.into_inner())
+            list_balances::list_balances(&service, request.into_inner(), admitted)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("list_balances task failed: {e}")))?
@@ -141,7 +149,7 @@ mod tests {
             let mut get_bal = GetBalanceRequest::default();
             get_bal.at_checkpoint = at_checkpoint;
             assert_not_served_here(
-                get_balance::get_balance(&service, get_bal.clone()).unwrap_err(),
+                get_balance::get_balance(&service, get_bal.clone(), None).unwrap_err(),
                 no_rpc_indexes,
             );
 
@@ -150,35 +158,35 @@ mod tests {
                 batch_bal.requests = vec![get_bal];
             }
             assert_not_served_here(
-                get_balance::batch_get_balances(&service, batch_bal).unwrap_err(),
+                get_balance::batch_get_balances(&service, batch_bal, None).unwrap_err(),
                 no_rpc_indexes,
             );
 
             let mut list_bal = ListBalancesRequest::default();
             list_bal.at_checkpoint = at_checkpoint;
             assert_not_served_here(
-                list_balances::list_balances(&service, list_bal).unwrap_err(),
+                list_balances::list_balances(&service, list_bal, None).unwrap_err(),
                 no_rpc_indexes,
             );
 
             let mut list_df = ListDynamicFieldsRequest::default();
             list_df.at_checkpoint = at_checkpoint;
             assert_not_served_here(
-                list_dynamic_fields::list_dynamic_fields(&service, list_df).unwrap_err(),
+                list_dynamic_fields::list_dynamic_fields(&service, list_df, None).unwrap_err(),
                 no_rpc_indexes,
             );
 
             let mut list_owned = ListOwnedObjectsRequest::default();
             list_owned.at_checkpoint = at_checkpoint;
             assert_not_served_here(
-                list_owned_objects::list_owned_objects(&service, list_owned).unwrap_err(),
+                list_owned_objects::list_owned_objects(&service, list_owned, None).unwrap_err(),
                 no_rpc_indexes,
             );
 
             let mut list_obj = ListObjectsRequest::default();
             list_obj.at_checkpoint = at_checkpoint;
             assert_not_served_here(
-                list_objects::list_objects(service.clone(), list_obj)
+                list_objects::list_objects(service.clone(), list_obj, None)
                     .await
                     .err()
                     .unwrap(),
@@ -186,7 +194,8 @@ mod tests {
             );
         }
         assert_not_served_here(
-            get_coin_info::get_coin_info(&service, GetCoinInfoRequest::default()).unwrap_err(),
+            get_coin_info::get_coin_info(&service, GetCoinInfoRequest::default(), None)
+                .unwrap_err(),
             no_rpc_indexes,
         );
     }
