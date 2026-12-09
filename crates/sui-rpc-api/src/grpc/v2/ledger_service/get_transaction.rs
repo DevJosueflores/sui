@@ -8,6 +8,8 @@ use crate::RpcService;
 use crate::TransactionNotFoundError;
 use crate::grpc::v2::render::{ExecutedAt, RenderContext};
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::monotonic_read::AdmittedFloor;
+use crate::reader::DisplayReads;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
@@ -35,6 +37,7 @@ pub const READ_MASK_DEFAULT: &str = crate::read_mask_defaults::TRANSACTION;
 pub fn get_transaction(
     service: &RpcService,
     request: GetTransactionRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<GetTransactionResponse, RpcError> {
     let transaction_digest = request
         .digest
@@ -64,12 +67,11 @@ pub fn get_transaction(
         FieldMaskTree::from(read_mask)
     };
 
-    let latest_checkpoint = service
-        .reader
-        .inner()
-        .get_latest_checkpoint()?
-        .sequence_number;
-    let render_context = RenderContext::empty(&service.reader);
+    let latest_checkpoint = latest_visible_checkpoint(service, admitted.as_ref())?;
+    let render_context = RenderContext::empty(
+        &service.reader,
+        DisplayReads::for_response(admitted.as_ref()),
+    );
     let floor_before_reads = service.reader.get_lowest_available_checkpoint()?;
     let (transaction_checkpoint, transaction) = read_transaction(
         service,
@@ -95,6 +97,7 @@ pub fn batch_get_transactions(
     BatchGetTransactionsRequest {
         digests, read_mask, ..
     }: BatchGetTransactionsRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<BatchGetTransactionsResponse, RpcError> {
     let read_mask = {
         let read_mask = read_mask.unwrap_or_else(|| FieldMask::from_str(READ_MASK_DEFAULT));
@@ -115,12 +118,11 @@ pub fn batch_get_transactions(
         ));
     }
 
-    let latest_checkpoint = service
-        .reader
-        .inner()
-        .get_latest_checkpoint()?
-        .sequence_number;
-    let render_context = RenderContext::empty(&service.reader);
+    let latest_checkpoint = latest_visible_checkpoint(service, admitted.as_ref())?;
+    let render_context = RenderContext::empty(
+        &service.reader,
+        DisplayReads::for_response(admitted.as_ref()),
+    );
     let floor_before_reads = service.reader.get_lowest_available_checkpoint()?;
     let reads = digests
         .into_iter()
@@ -163,6 +165,26 @@ pub fn batch_get_transactions(
         .collect();
 
     Ok(BatchGetTransactionsResponse::new(transactions))
+}
+
+/// The highest checkpoint whose transactions a request reads: the height the wait layer admitted
+/// the request at, if it did, and otherwise the node's latest executed checkpoint. A transaction
+/// and the object versions it read and wrote are fixed once its checkpoint is, so an answer from
+/// a checkpoint at or below the admitted height keeps the admitted stamp.
+fn latest_visible_checkpoint(
+    service: &RpcService,
+    admitted: Option<&AdmittedFloor>,
+) -> Result<u64, RpcError> {
+    Ok(match admitted {
+        Some(admitted) => admitted.response.admitted(),
+        None => {
+            service
+                .reader
+                .inner()
+                .get_latest_checkpoint()?
+                .sequence_number
+        }
+    })
 }
 
 /// Reads and renders transaction `digest`. Returns the checkpoint the transaction is in, when
@@ -331,6 +353,8 @@ mod tests {
 
     use super::*;
     use crate::ledger_history::query_options::assert_below_serving_floor_error;
+    use crate::monotonic_read::GroupHeight;
+    use crate::monotonic_read::ResponseHeight;
     use crate::reader::assert_version_not_retained;
     use crate::stub_store::StubStore;
 
@@ -372,10 +396,10 @@ mod tests {
         }
         .into_service();
         assert_below_serving_floor_error(
-            get_transaction(&stored, request(&first, "digest")).unwrap_err(),
+            get_transaction(&stored, request(&first, "digest"), None).unwrap_err(),
             1,
         );
-        let served = get_transaction(&stored, request(&second, "digest")).unwrap();
+        let served = get_transaction(&stored, request(&second, "digest"), None).unwrap();
         assert_eq!(served.transaction.unwrap().digest, Some(second.clone()));
 
         let objects_pruned = |lowest_available_checkpoint| {
@@ -386,10 +410,11 @@ mod tests {
             }
             .into_service()
         };
-        let error = get_transaction(&objects_pruned(0), request(&first, "objects")).unwrap_err();
+        let error =
+            get_transaction(&objects_pruned(0), request(&first, "objects"), None).unwrap_err();
         assert_eq!(code(error), tonic::Code::Internal as i32);
         assert_below_serving_floor_error(
-            get_transaction(&objects_pruned(1), request(&first, "objects")).unwrap_err(),
+            get_transaction(&objects_pruned(1), request(&first, "objects"), None).unwrap_err(),
             1,
         );
     }
@@ -411,14 +436,14 @@ mod tests {
         };
 
         assert_below_serving_floor_error(
-            get_transaction(&pruned_during_reads(), request(&first, "objects")).unwrap_err(),
+            get_transaction(&pruned_during_reads(), request(&first, "objects"), None).unwrap_err(),
             1,
         );
 
         let mut request = BatchGetTransactionsRequest::default();
         request.digests = vec![first, second];
         request.read_mask = Some(FieldMask::from_str("objects"));
-        let response = batch_get_transactions(&pruned_during_reads(), request).unwrap();
+        let response = batch_get_transactions(&pruned_during_reads(), request, None).unwrap();
         let codes = response
             .transactions
             .iter()
@@ -449,7 +474,7 @@ mod tests {
         let mut request = BatchGetTransactionsRequest::default();
         request.digests = vec![first, second.clone(), unknown];
         request.read_mask = Some(FieldMask::from_str("digest"));
-        let response = batch_get_transactions(&service, request).unwrap();
+        let response = batch_get_transactions(&service, request, None).unwrap();
         let codes = response
             .transactions
             .iter()
@@ -486,8 +511,56 @@ mod tests {
         .into_service();
 
         assert_version_not_retained(
-            get_transaction(&service, request(&second, "objects")).unwrap_err(),
+            get_transaction(&service, request(&second, "objects"), None).unwrap_err(),
         );
-        get_transaction(&service, request(&second, "digest")).unwrap();
+        get_transaction(&service, request(&second, "digest"), None).unwrap();
+    }
+
+    /// A request admitted at checkpoint 0 reads the transaction in checkpoint 1, which the node
+    /// stores, as `NotFound`, alone and in a batch, and serves the one in checkpoint 0 with its
+    /// object versions, keeping the admitted stamp.
+    #[test]
+    fn transaction_above_the_admitted_height_is_not_found() {
+        let checkpoints = StubStore::two_checkpoints();
+        let [first, second] = digests(&checkpoints).try_into().unwrap();
+        let service = StubStore::with_checkpoints(checkpoints).into_service();
+        let admitted = AdmittedFloor {
+            floor: 0,
+            history: GroupHeight::Ready(0),
+            response: ResponseHeight::new(0),
+        };
+
+        let error = get_transaction(&service, request(&second, "digest"), Some(admitted.clone()))
+            .unwrap_err();
+        assert_eq!(code(error), tonic::Code::NotFound as i32);
+        let served = get_transaction(
+            &service,
+            request(&first, "digest,objects"),
+            Some(admitted.clone()),
+        )
+        .unwrap();
+        assert_eq!(served.transaction.unwrap().digest, Some(first.clone()));
+
+        let mut batch = BatchGetTransactionsRequest::default();
+        batch.digests = vec![first, second.clone()];
+        batch.read_mask = Some(FieldMask::from_str("digest"));
+        let response = batch_get_transactions(&service, batch, Some(admitted.clone())).unwrap();
+        let codes = response
+            .transactions
+            .iter()
+            .map(|result| match &result.result {
+                Some(get_transaction_result::Result::Transaction(_)) => tonic::Code::Ok as i32,
+                Some(get_transaction_result::Result::Error(status)) => status.code,
+                _ => panic!("unexpected result in {response:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes,
+            [tonic::Code::Ok as i32, tonic::Code::NotFound as i32]
+        );
+        assert_eq!(admitted.response.checkpoint(), Some(0));
+
+        let served = get_transaction(&service, request(&second, "digest"), None).unwrap();
+        assert_eq!(served.transaction.unwrap().digest, Some(second));
     }
 }

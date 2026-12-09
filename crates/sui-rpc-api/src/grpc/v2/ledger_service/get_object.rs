@@ -16,8 +16,10 @@ use crate::monotonic_read::GroupHeight;
 use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
 use crate::monotonic_read::floor_not_reached;
 use crate::reader::AtCheckpointUpperBound;
+use crate::reader::DisplayReads;
 use crate::reader::StateReader;
 use crate::reader::not_ready;
+use crate::reader::written_at_or_before;
 use mysten_common::ZipDebugEqIteratorExt;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
@@ -102,6 +104,19 @@ impl ObjectSelector {
     /// a fullnode, and kv-rpc's object-at-checkpoint reads.
     pub fn selects_version_by_bound(&self) -> bool {
         matches!(self, Self::MaxVersion { .. }) || self.at_checkpoint().is_some()
+    }
+
+    /// Whether the read answers from the fullnode's live state, which no checkpoint bounds: the
+    /// latest version, and `max_version` without `at_checkpoint`.
+    fn reads_live_state(&self) -> bool {
+        matches!(
+            self,
+            Self::Latest
+                | Self::MaxVersion {
+                    at_checkpoint: None,
+                    ..
+                }
+        )
     }
 
     /// The `NotFound` error for `object_id` when this selector finds no object.
@@ -237,14 +252,38 @@ pub fn batch_get_objects(
 
 /// Reads every item of a validated request, one result per item, then applies
 /// [`refuse_out_of_range_below_floor`] if the wait layer admitted the request.
+///
+/// A request the wait layer admitted at height H is answered with nothing newer than its stamp:
+///
+/// - An item that reads live state ([`ObjectSelector::reads_live_state`]) makes the whole
+///   response read live state, so it is stamped with the execution watermark.
+/// - `at_checkpoint` is bounded by H as well as by the rpc indexes
+///   ([`at_checkpoint_upper_bound_for`]), so an item never serves data above H.
+/// - An exact `version` without `at_checkpoint` written by a transaction in a checkpoint above
+///   H, or in no checkpoint yet, is `NOT_FOUND` ([`visible_through`]), also in a response that
+///   reads live state.
+/// - Display renders read the objects at the stamp ([`DisplayReads::for_response`]).
 fn read_objects(
     service: &RpcService,
     requests: &[(Address, ObjectSelector)],
     read_mask: &FieldMaskTree,
     admitted: Option<AdmittedFloor>,
 ) -> Result<Vec<Result<Object, RpcError>>, RpcError> {
-    let upper_bound = load_at_checkpoint_upper_bound(service, requests)?;
-    let render_context = RenderContext::empty(&service.reader);
+    if let Some(admitted) = &admitted
+        && requests
+            .iter()
+            .any(|(_, selector)| selector.reads_live_state())
+    {
+        admitted.response.read_live_state();
+    }
+    let upper_bound = load_at_checkpoint_upper_bound(service, requests, admitted.as_ref())?;
+    let admitted_height = admitted
+        .as_ref()
+        .map(|admitted| admitted.response.admitted());
+    let render_context = RenderContext::empty(
+        &service.reader,
+        DisplayReads::for_response(admitted.as_ref()),
+    );
     let reads = requests
         .iter()
         .map(|&(object_id, selector)| {
@@ -253,6 +292,7 @@ fn read_objects(
                 object_id,
                 selector,
                 upper_bound.as_ref(),
+                admitted_height,
                 read_mask,
                 &render_context,
             )
@@ -279,17 +319,56 @@ fn read_objects(
 fn load_at_checkpoint_upper_bound(
     service: &RpcService,
     requests: &[(Address, ObjectSelector)],
+    admitted: Option<&AdmittedFloor>,
 ) -> Result<Option<AtCheckpointUpperBound>, RpcError> {
     let any = |predicate: fn(&ObjectSelector) -> bool| {
         requests.iter().any(|(_, selector)| predicate(selector))
     };
     if any(|selector| selector.at_checkpoint().is_some()) {
-        return service.reader.at_checkpoint_upper_bound().map(Some);
+        let indexed = service.reader.at_checkpoint_upper_bound()?;
+        return Ok(Some(at_checkpoint_upper_bound_for(indexed, admitted)));
     }
     if any(|selector| matches!(selector, ObjectSelector::MaxVersion { .. })) {
         service.reader.require_rpc_index_history()?;
     }
     Ok(None)
+}
+
+/// The upper bound of a request's `at_checkpoint` reads: `indexed`, the checkpoint every rpc
+/// index has committed, capped at the height the wait layer admitted the request at, if it did.
+/// A request admitted at H is stamped with H, so an `at_checkpoint` above H is refused
+/// (`OUT_OF_RANGE`, `ABOVE_LATEST_AVAILABLE`), and a `max_version` read with `at_checkpoint`
+/// selects among the versions written up to H.
+fn at_checkpoint_upper_bound_for(
+    indexed: AtCheckpointUpperBound,
+    admitted: Option<&AdmittedFloor>,
+) -> AtCheckpointUpperBound {
+    match admitted {
+        Some(admitted) => {
+            AtCheckpointUpperBound::new(indexed.highest_indexed().min(admitted.response.admitted()))
+        }
+        None => indexed,
+    }
+}
+
+/// Whether an exact `version` read without `at_checkpoint` may answer with `object` for a
+/// request admitted at `admitted_height`: only if the transaction that wrote it is in a
+/// checkpoint at or below that height (see [`written_at_or_before`]). The execution watermark a
+/// response that reads live state is stamped with does not cover a transaction in no checkpoint
+/// yet, so the check applies to such a response too. A request that did not opt in
+/// (`admitted_height` is `None`) answers with every version this node holds.
+fn visible_through(
+    reader: &StateReader,
+    object: &StoredObject,
+    admitted_height: Option<u64>,
+) -> bool {
+    admitted_height.is_none_or(|checkpoint| {
+        written_at_or_before(
+            reader.inner().as_ref(),
+            &object.previous_transaction,
+            checkpoint,
+        )
+    })
 }
 
 /// Refuses the request if one of `results` is `OUT_OF_RANGE`, other than `VERSION_NOT_RETAINED`,
@@ -308,7 +387,7 @@ fn load_at_checkpoint_upper_bound(
 /// object, never on the indexes, so it always stands.
 fn refuse_out_of_range_below_floor<T>(
     results: &[Result<T, RpcError>],
-    AdmittedFloor { floor, history }: AdmittedFloor,
+    AdmittedFloor { floor, history, .. }: AdmittedFloor,
 ) -> Result<(), RpcError> {
     let may_depend_on_index_lag = |error: &RpcError| {
         error.code() == tonic::Code::OutOfRange
@@ -538,13 +617,16 @@ enum ObjectRead {
 /// deletion or wrap answers `NotFound`, describing the removal if [`read_object`] finds it.
 /// `Ok(None)` if a `version` or `max_version` read found the version it needs missing, and no
 /// removal there that it can answer with (see [`ObjectRead::Missing`]);
-/// [`resolve_missing_versions`] answers it after the reads.
+/// [`resolve_missing_versions`] answers it after the reads. An exact `version` without
+/// `at_checkpoint` that [`visible_through`] hides from a request admitted at `admitted_height`
+/// is `NotFound`.
 #[tracing::instrument(skip(service, render_context))]
 fn get_object_impl(
     service: &RpcService,
     object_id: Address,
     selector: ObjectSelector,
     upper_bound: Option<&AtCheckpointUpperBound>,
+    admitted_height: Option<u64>,
     read_mask: &FieldMaskTree,
     render_context: &RenderContext,
 ) -> Result<Option<Object>, RpcError> {
@@ -569,9 +651,16 @@ fn get_object_impl(
             None => ObjectsOrTombstones(reader).latest(id)?,
         };
         return match newest {
-            Some(ObjectOrTombstone::Object(object)) if object.version().value() == version => Ok(
-                Some(service.render_object_to_proto(&object, read_mask, render_context)),
-            ),
+            Some(ObjectOrTombstone::Object(object)) if object.version().value() == version => {
+                if !visible_through(reader, &object, admitted_height) {
+                    return Err(selector.not_found(object_id).into());
+                }
+                Ok(Some(service.render_object_to_proto(
+                    &object,
+                    read_mask,
+                    render_context,
+                )))
+            }
             Some(item) if item.stored_version().value() < version => {
                 Err(selector.not_found(object_id).into())
             }
@@ -609,6 +698,17 @@ fn get_object_impl(
         _ => read()?,
     };
     match read {
+        ObjectRead::Live(object)
+            if matches!(
+                selector,
+                ObjectSelector::Version {
+                    at_checkpoint: None,
+                    ..
+                }
+            ) && !visible_through(reader, &object, admitted_height) =>
+        {
+            Err(selector.not_found(object_id).into())
+        }
         ObjectRead::Live(object) => Ok(Some(service.render_object_to_proto(
             &object,
             read_mask,
@@ -2355,6 +2455,159 @@ mod admitted_floor_tests {
     use crate::reader::NotReadyCause;
     use crate::reader::assert_refusal;
     use crate::reader::version_not_retained;
+    use crate::stub_store::StubStore;
+    use sui_rpc::proto::sui::rpc::v2::get_object_result;
+    use sui_types::effects::TransactionEffectsAPI;
+    use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
+
+    fn admitted_at(height: u64) -> AdmittedFloor {
+        AdmittedFloor {
+            floor: height,
+            history: GroupHeight::Ready(height),
+            response: crate::monotonic_read::ResponseHeight::new(height),
+        }
+    }
+
+    fn request(object_id: Address, version: Option<u64>) -> GetObjectRequest {
+        let mut request = GetObjectRequest::default();
+        request.object_id = Some(object_id.to_string());
+        request.version = version;
+        request.read_mask = Some(FieldMask::from_str("object_id,version"));
+        request
+    }
+
+    /// A store holding `StubStore::two_checkpoints`, whose transaction in checkpoint 0 creates an
+    /// object that the one in checkpoint 1 mutates, with each version recording the transaction
+    /// that wrote it. Returns the store, the object's id, and the versions checkpoints 0 and 1
+    /// wrote.
+    fn store_with_object_written_in_two_checkpoints() -> (StubStore, Address, [u64; 2]) {
+        let checkpoints = StubStore::two_checkpoints();
+        let id = TestCheckpointBuilder::derive_object_id(1);
+        // Every object a transaction writes is at the transaction's lamport version.
+        let writes = checkpoints
+            .iter()
+            .map(|checkpoint| {
+                let effects = &checkpoint.transactions[0].effects;
+                (effects.lamport_version(), *effects.transaction_digest())
+            })
+            .collect::<Vec<_>>();
+        let mut store = StubStore::with_checkpoints(checkpoints);
+        for object in &mut store.objects {
+            if let Some((_, digest)) = writes
+                .iter()
+                .find(|(version, _)| object.id() == id && object.version() == *version)
+            {
+                object.previous_transaction = *digest;
+            }
+        }
+        (store, id.into(), [writes[0].0.value(), writes[1].0.value()])
+    }
+
+    fn outcomes(response: &BatchGetObjectsResponse) -> Vec<Result<u64, i32>> {
+        response
+            .objects
+            .iter()
+            .map(|result| match &result.result {
+                Some(get_object_result::Result::Object(object)) => Ok(object.version.unwrap()),
+                Some(get_object_result::Result::Error(status)) => Err(status.code),
+                _ => panic!("unexpected result in {response:?}"),
+            })
+            .collect()
+    }
+
+    /// A request admitted at checkpoint 0 reads the version written in checkpoint 0 and answers
+    /// `NotFound` for the one written in checkpoint 1, keeping the admitted stamp. A batch with a
+    /// latest read reads live state: its latest read serves the newest version, and its exact
+    /// versions are still checked against the admitted height. A request without the header
+    /// reads both versions.
+    #[test]
+    fn exact_version_written_above_the_admitted_height_is_not_found() {
+        let (store, id, [created, mutated]) = store_with_object_written_in_two_checkpoints();
+        let service = store.into_service();
+        let not_found = tonic::Code::NotFound as i32;
+
+        let admitted = admitted_at(0);
+        let read = |version| {
+            get_object(&service, request(id, Some(version)), Some(admitted.clone()))
+                .map(|response| response.object.unwrap().version.unwrap())
+                .map_err(|error| error.into_status_proto().code)
+        };
+        assert_eq!(read(created), Ok(created));
+        assert_eq!(read(mutated), Err(not_found));
+        let mut batch = BatchGetObjectsRequest::default();
+        batch.requests = vec![request(id, Some(created)), request(id, Some(mutated))];
+        let response = batch_get_objects(&service, batch, Some(admitted.clone())).unwrap();
+        assert_eq!(outcomes(&response), [Ok(created), Err(not_found)]);
+        assert_eq!(admitted.response.checkpoint(), Some(0));
+
+        let admitted = admitted_at(0);
+        let mut batch = BatchGetObjectsRequest::default();
+        batch.requests = vec![request(id, None), request(id, Some(mutated))];
+        let response = batch_get_objects(&service, batch, Some(admitted.clone())).unwrap();
+        assert_eq!(outcomes(&response), [Ok(mutated), Err(not_found)]);
+        assert_eq!(admitted.response.checkpoint(), None);
+
+        let version = get_object(&service, request(id, Some(mutated)), None)
+            .unwrap()
+            .object
+            .unwrap()
+            .version;
+        assert_eq!(version, Some(mutated));
+    }
+
+    /// On a node without object version history, the latest version is `NotFound` for a request
+    /// admitted below the checkpoint that wrote it, and served at that checkpoint.
+    #[test]
+    fn without_history_latest_version_above_the_admitted_height_is_not_found() {
+        let (store, id, [_, mutated]) = store_with_object_written_in_two_checkpoints();
+        let service = StubStore {
+            retains_object_version_history: false,
+            ..store
+        }
+        .into_service();
+
+        let error =
+            get_object(&service, request(id, Some(mutated)), Some(admitted_at(0))).unwrap_err();
+        assert_eq!(error.into_status_proto().code, tonic::Code::NotFound as i32);
+        let admitted = admitted_at(1);
+        let response =
+            get_object(&service, request(id, Some(mutated)), Some(admitted.clone())).unwrap();
+        assert_eq!(response.object.unwrap().version, Some(mutated));
+        assert_eq!(admitted.response.checkpoint(), Some(1));
+    }
+
+    /// An opted-in latest read reads live state.
+    #[test]
+    fn latest_read_reads_live_state() {
+        let (store, id, [_, mutated]) = store_with_object_written_in_two_checkpoints();
+        let service = store.into_service();
+        let admitted = admitted_at(0);
+
+        let response = get_object(&service, request(id, None), Some(admitted.clone())).unwrap();
+        assert_eq!(response.object.unwrap().version, Some(mutated));
+        assert_eq!(admitted.response.checkpoint(), None);
+    }
+
+    /// An opted-in request's `at_checkpoint` is bounded by its admitted height as well as by the
+    /// indexes: above it, the refusal names the first checkpoint above the admitted height. A
+    /// request without the header is bounded by the indexes alone.
+    #[test]
+    fn at_checkpoint_above_the_admitted_height_is_refused() {
+        use crate::ledger_history::query_options::assert_above_latest_available_error;
+
+        let indexed = AtCheckpointUpperBound::new(10);
+        let admitted = admitted_at(5);
+        let bound = at_checkpoint_upper_bound_for(indexed, Some(&admitted));
+        bound.check(5).unwrap();
+        assert_above_latest_available_error(bound.check(6).unwrap_err(), "at_checkpoint", 6, 6);
+        assert_eq!(admitted.response.checkpoint(), Some(5));
+
+        let below_indexes = at_checkpoint_upper_bound_for(indexed, Some(&admitted_at(12)));
+        assert_eq!(below_indexes.highest_indexed(), 10);
+        at_checkpoint_upper_bound_for(indexed, None)
+            .check(10)
+            .unwrap();
+    }
 
     /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer refuses the request as the
     /// floor not reached while the History height was below 7 at admission, as not ready while
@@ -2362,7 +2615,11 @@ mod admitted_floor_tests {
     /// answers stand however far History trailed.
     #[test]
     fn out_of_range_before_the_indexes_reach_the_floor_is_refused_as_retryable() {
-        let admitted = |history| AdmittedFloor { floor: 7, history };
+        let admitted = |history| AdmittedFloor {
+            floor: 7,
+            history,
+            response: crate::monotonic_read::ResponseHeight::new(7),
+        };
         let answers = |error| -> [Result<(), RpcError>; 2] { [Ok(()), Err(error)] };
         let out_of_range = || answers(RpcError::new(tonic::Code::OutOfRange, "answer"));
         let restoring = admitted(GroupHeight::NotReady(NotReadyCause::RestoreBackfill));
@@ -2377,7 +2634,7 @@ mod admitted_floor_tests {
             assert_floor_not_reached(&status, 7, height + 1);
         }
         assert_refusal(
-            refuse_out_of_range_below_floor(&out_of_range(), restoring).unwrap_err(),
+            refuse_out_of_range_below_floor(&out_of_range(), restoring.clone()).unwrap_err(),
             tonic::Code::Unavailable,
             ErrorReason::NotReady,
             "restore_backfill",
@@ -2386,7 +2643,8 @@ mod admitted_floor_tests {
             refuse_out_of_range_below_floor(&out_of_range(), admitted(GroupHeight::Ready(height)))
                 .unwrap();
         }
-        refuse_out_of_range_below_floor(&answers(version_not_retained()), restoring).unwrap();
+        refuse_out_of_range_below_floor(&answers(version_not_retained()), restoring.clone())
+            .unwrap();
         refuse_out_of_range_below_floor(
             &answers(RpcError::new(tonic::Code::NotFound, "answer")),
             restoring,

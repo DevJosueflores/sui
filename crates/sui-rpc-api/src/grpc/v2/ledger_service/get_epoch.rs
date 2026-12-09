@@ -32,7 +32,11 @@ pub const READ_MASK_DEFAULT: &str = crate::read_mask_defaults::EPOCH;
 /// set exactly when `last_checkpoint` is, from the same rpc-store row, as soon as the row has
 /// them.
 #[tracing::instrument(skip(service))]
-pub fn get_epoch(service: &RpcService, request: GetEpochRequest) -> Result<GetEpochResponse> {
+pub fn get_epoch(
+    service: &RpcService,
+    request: GetEpochRequest,
+    admitted: Option<crate::monotonic_read::AdmittedFloor>,
+) -> Result<GetEpochResponse> {
     let read_mask = {
         let read_mask = request
             .read_mask
@@ -53,6 +57,26 @@ pub fn get_epoch(service: &RpcService, request: GetEpochRequest) -> Result<GetEp
     let indexes = service.reader.inner().indexes();
     let epoch = request.epoch.unwrap_or(live_epoch);
 
+    // The live epoch's answer (`epoch` unset or equal to the live epoch) takes its protocol
+    // config, start, reference gas price and system state from the live system state, so it
+    // reads live state. Any other epoch's answer comes from rows of the `epochs` index and from
+    // the committee store, which holds an epoch's committee from the end of the epoch before.
+    // The live state only decides that the epoch is not the live one. The index can hold rows
+    // written for checkpoints above the History height H the request was admitted at, so an
+    // opted-in request reads each row as of H (`epoch_info_as_of`) and keeps the admitted stamp.
+    let admitted_height = match &admitted {
+        Some(admitted) if epoch == live_epoch => {
+            admitted.response.read_live_state();
+            None
+        }
+        Some(admitted) => Some(admitted.response.admitted()),
+        None => None,
+    };
+    let visible = |epoch_info: EpochInfo| match admitted_height {
+        Some(height) => epoch_info_as_of(epoch_info, height),
+        None => Some(epoch_info),
+    };
+
     // A past epoch's data lives only in the rpc indexes; the live system state is the live
     // epoch's. An epoch after the live one does not exist yet, which needs no index to tell.
     if epoch < live_epoch && indexes.is_none() {
@@ -63,7 +87,8 @@ pub fn get_epoch(service: &RpcService, request: GetEpochRequest) -> Result<GetEp
     let epoch_info = indexes
         .map(|indexes| indexes.get_epoch_info(epoch))
         .transpose()?
-        .flatten();
+        .flatten()
+        .and_then(visible);
 
     if epoch != live_epoch && epoch_info.is_none() {
         return Err(EpochNotFoundError::new(epoch).into());
@@ -143,6 +168,7 @@ pub fn get_epoch(service: &RpcService, request: GetEpochRequest) -> Result<GetEp
                 .map(|indexes| indexes.get_epoch_info(previous))
                 .transpose()?
                 .flatten()
+                .and_then(visible)
                 .and_then(|info| info.tx_hi),
         };
     }
@@ -175,6 +201,53 @@ pub fn get_epoch(service: &RpcService, request: GetEpochRequest) -> Result<GetEp
 fn epoch_start_system_state(epoch_info: EpochInfo) -> Option<SuiSystemState> {
     epoch_info.start_checkpoint?;
     epoch_info.system_state
+}
+
+/// `epoch_info` as of the end of `checkpoint`, for an answer that holds nothing newer than it:
+/// `None` if the epoch starts after `checkpoint`, and without its end-of-epoch fields if it ends
+/// after `checkpoint`, as if its last checkpoint were not indexed yet.
+fn epoch_info_as_of(epoch_info: EpochInfo, checkpoint: u64) -> Option<EpochInfo> {
+    if epoch_info
+        .start_checkpoint
+        .is_some_and(|start| start > checkpoint)
+    {
+        return None;
+    }
+    if epoch_info
+        .end_checkpoint
+        .is_none_or(|end| end <= checkpoint)
+    {
+        return Some(epoch_info);
+    }
+    Some(EpochInfo {
+        epoch: epoch_info.epoch,
+        protocol_version: epoch_info.protocol_version,
+        start_timestamp_ms: epoch_info.start_timestamp_ms,
+        start_checkpoint: epoch_info.start_checkpoint,
+        reference_gas_price: epoch_info.reference_gas_price,
+        system_state: epoch_info.system_state,
+        ..EpochInfo::default()
+    })
+}
+
+/// A store holding `checkpoints`, their objects, and a system state in `epoch` at
+/// `protocol_version`.
+#[cfg(test)]
+pub(super) fn stub_store_with_system_state(
+    checkpoints: Vec<sui_types::full_checkpoint_content::Checkpoint>,
+    epoch: EpochId,
+    protocol_version: u64,
+) -> crate::stub_store::StubStore {
+    use sui_types::sui_system_state::mock;
+
+    let mut inner = mock::sui_system_state_inner_v1();
+    inner.epoch = epoch;
+    inner.protocol_version = protocol_version;
+    let mut store = crate::stub_store::StubStore::with_checkpoints(checkpoints);
+    store
+        .objects
+        .extend(mock::system_state_output_objects(SuiSystemState::V1(inner)));
+    store
 }
 
 /// Set the end-of-epoch fields `read_mask` selects from `epoch_info`. Call it exactly when the
@@ -408,5 +481,88 @@ mod tests {
             // `attributes` holds exactly the settings with a value.
             assert!(message.attributes.keys().eq(settings.keys()));
         }
+    }
+
+    fn admitted_at(height: u64) -> crate::monotonic_read::AdmittedFloor {
+        crate::monotonic_read::AdmittedFloor {
+            floor: height,
+            history: crate::monotonic_read::GroupHeight::Ready(height),
+            response: crate::monotonic_read::ResponseHeight::new(height),
+        }
+    }
+
+    fn request(epoch: Option<u64>) -> GetEpochRequest {
+        let mut request = GetEpochRequest::default();
+        request.epoch = epoch;
+        request.read_mask = Some(FieldMask::from_str("epoch"));
+        request
+    }
+
+    /// An opted-in read of the live epoch, by default or by number, reads live state; a read of
+    /// an epoch after it is `NotFound` and keeps the admitted stamp.
+    #[test]
+    fn live_epoch_reads_live_state() {
+        let service = stub_store_with_system_state(
+            crate::stub_store::StubStore::two_checkpoints(),
+            0,
+            ProtocolVersion::MAX.as_u64(),
+        )
+        .into_service();
+
+        for epoch in [None, Some(0)] {
+            let admitted = admitted_at(1);
+            let response = get_epoch(&service, request(epoch), Some(admitted.clone())).unwrap();
+            assert_eq!(response.epoch.unwrap().epoch, Some(0));
+            assert_eq!(admitted.response.checkpoint(), None, "epoch {epoch:?}");
+        }
+
+        let admitted = admitted_at(1);
+        let error = get_epoch(&service, request(Some(1)), Some(admitted.clone())).unwrap_err();
+        assert_eq!(error.into_status_proto().code, tonic::Code::NotFound as i32);
+        assert_eq!(admitted.response.checkpoint(), Some(1));
+
+        let response = get_epoch(&service, request(None), None).unwrap();
+        assert_eq!(response.epoch.unwrap().epoch, Some(0));
+    }
+
+    /// As of a checkpoint inside an epoch, the epoch's row keeps its start and loses every
+    /// end-of-epoch field; as of its last checkpoint or later the row is whole; as of a
+    /// checkpoint before its start the epoch does not exist.
+    #[test]
+    fn epoch_info_as_of_hides_data_above_the_checkpoint() {
+        let ended = EpochInfo {
+            epoch: 3,
+            protocol_version: Some(7),
+            start_timestamp_ms: Some(100),
+            end_timestamp_ms: Some(200),
+            start_checkpoint: Some(5),
+            end_checkpoint: Some(10),
+            reference_gas_price: Some(1000),
+            tx_hi: Some(42),
+            safe_mode: Some(false),
+            epoch_commitments: Some(Vec::new()),
+            total_stake: Some(9),
+            total_gas_fees: Some(8),
+            ..EpochInfo::default()
+        };
+
+        assert_eq!(epoch_info_as_of(ended.clone(), 10), Some(ended.clone()));
+        assert_eq!(epoch_info_as_of(ended.clone(), 11), Some(ended.clone()));
+        assert_eq!(
+            epoch_info_as_of(ended.clone(), 9),
+            Some(EpochInfo {
+                epoch: 3,
+                protocol_version: Some(7),
+                start_timestamp_ms: Some(100),
+                start_checkpoint: Some(5),
+                reference_gas_price: Some(1000),
+                ..EpochInfo::default()
+            })
+        );
+        assert_eq!(
+            epoch_info_as_of(ended.clone(), 5).unwrap().end_checkpoint,
+            None
+        );
+        assert_eq!(epoch_info_as_of(ended, 4), None);
     }
 }
