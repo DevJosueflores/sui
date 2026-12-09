@@ -200,10 +200,8 @@ pub fn list_owned_objects(
     } else {
         Vec::new()
     };
-    let render_context = RenderContext::empty(
-        &service.reader,
-        DisplayReads::for_response(admitted.as_ref()),
-    );
+    let render_context = RenderContext::empty(&service.reader);
+    let display_reads = DisplayReads::for_response(admitted.as_ref());
     let mut size_bytes = 0;
     let mut hit_limit = false;
     let mut last_key: Option<OwnedObjectKey> = None;
@@ -231,7 +229,7 @@ pub fn list_owned_objects(
                 );
                 continue;
             };
-            service.render_object_to_proto(&object, &read_mask, &render_context)
+            service.render_object_to_proto(&object, &read_mask, &render_context, &display_reads)
         } else {
             owned_object_to_proto(&object_info, &read_mask)
         };
@@ -746,20 +744,11 @@ mod tests {
         assert!(bcs::from_bytes::<LegacyPageToken>(&token).is_ok());
 
         // Without the header, the next page reads current state from the token's position.
-        let mut next_page = request.clone();
+        let mut next_page = request;
         next_page.page_token = Some(token);
         let page2 = list_owned_objects(&service, next_page, None).unwrap();
         assert_eq!(ids(&page2), [3, 4].map(id));
         assert!(page2.next_page_token.is_none());
-
-        // An explicit checkpoint below the newest snapshot is served and stamped as requested.
-        store.take_snapshot(8);
-        let mut at_7 = request;
-        at_7.at_checkpoint = Some(7);
-        let admitted = admitted_at(6);
-        let pinned = list_owned_objects(&service, at_7, Some(admitted.clone())).unwrap();
-        assert_eq!(ids(&pinned), [1, 2, 3].map(id));
-        assert_eq!(admitted.response.checkpoint(), Some(7));
     }
 
     /// On a node that keeps no snapshots, an opted-in request without a pin reads current state

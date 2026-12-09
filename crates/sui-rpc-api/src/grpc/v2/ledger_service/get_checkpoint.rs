@@ -11,7 +11,6 @@ use crate::error::CheckpointNotFoundError;
 use crate::grpc::v2::render::RenderContext;
 use crate::ledger_history::query_options::below_serving_floor;
 use crate::monotonic_read::AdmittedFloor;
-use crate::reader::DisplayReads;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
@@ -47,27 +46,23 @@ pub fn get_checkpoint(
         })?;
         FieldMaskTree::from(read_mask)
     };
-    let display_reads = DisplayReads::for_response(admitted.as_ref());
     read_visible_checkpoint(
         service,
         request.checkpoint_id,
         &read_mask,
         admitted.as_ref(),
-        &display_reads,
     )
     .map(GetCheckpointResponse::new)
 }
 
 /// Reads and renders the checkpoint `checkpoint_id` names (the latest one if none) with the
-/// validated `read_mask`, refusing a checkpoint below the serving floor as pruned. Display
-/// renders read through `display_reads`, which a stream shares across its items.
+/// validated `read_mask`, refusing a checkpoint below the serving floor as pruned.
 pub(crate) fn read_stored_checkpoint(
     service: &RpcService,
     checkpoint_id: Option<CheckpointId>,
     read_mask: &FieldMaskTree,
-    display_reads: &DisplayReads,
 ) -> Result<Checkpoint, RpcError> {
-    read_visible_checkpoint(service, checkpoint_id, read_mask, None, display_reads)
+    read_visible_checkpoint(service, checkpoint_id, read_mask, None)
 }
 
 /// [`read_stored_checkpoint`] for a request the wait layer admitted at height H, if it did
@@ -79,7 +74,6 @@ fn read_visible_checkpoint(
     checkpoint_id: Option<CheckpointId>,
     read_mask: &FieldMaskTree,
     admitted: Option<&AdmittedFloor>,
-    display_reads: &DisplayReads,
 ) -> Result<Checkpoint, RpcError> {
     let checkpoint_id = checkpoint_id.or_else(|| {
         admitted.map(|admitted| CheckpointId::SequenceNumber(admitted.response.admitted()))
@@ -99,7 +93,6 @@ fn read_visible_checkpoint(
         read_mask,
         floor_before_reads,
         admitted,
-        display_reads,
     );
 
     let lowest_available_checkpoint = service.reader.get_lowest_available_checkpoint()?;
@@ -117,18 +110,22 @@ fn read_visible_checkpoint(
 /// its contents; the caller checks the floor again after the reads. A lookup by digest that finds
 /// nothing cannot tell a pruned checkpoint from one that never existed, and answers `NotFound`
 /// with no sequence number.
+///
+/// A checkpoint above the latest one is `NotFound`: the admitted height for a request the wait
+/// layer admitted (`admitted`), otherwise the node's latest executed checkpoint. A lookup by
+/// digest of such a checkpoint answers exactly as one for a digest the node does not store, so the
+/// answer names no sequence number above the latest checkpoint.
 fn read_checkpoint(
     service: &RpcService,
     checkpoint_id: Option<CheckpointId>,
     read_mask: &FieldMaskTree,
     floor_before_reads: u64,
     admitted: Option<&AdmittedFloor>,
-    display_reads: &DisplayReads,
 ) -> (Option<u64>, Result<Checkpoint, RpcError>) {
     let store = service.reader.inner();
-    let verified_summary = match checkpoint_id {
+    let (verified_summary, requested_digest) = match checkpoint_id {
         Some(CheckpointId::SequenceNumber(s)) => match store.get_checkpoint_by_sequence_number(s) {
-            Some(summary) => summary,
+            Some(summary) => (summary, None),
             None => {
                 return (
                     Some(s),
@@ -147,16 +144,29 @@ fn read_checkpoint(
                 }
             };
             match store.get_checkpoint_by_digest(&digest.into()) {
-                Some(summary) => summary,
+                Some(summary) => (summary, Some(digest)),
                 None => return (None, Err(CheckpointNotFoundError::digest(digest).into())),
             }
         }
         _ => match store.get_latest_checkpoint() {
-            Ok(summary) => summary,
+            Ok(summary) => (summary, None),
             Err(error) => return (None, Err(error.into())),
         },
     };
     let sequence_number = verified_summary.data().sequence_number;
+    let latest_checkpoint = match latest_visible_checkpoint(service, admitted) {
+        Ok(latest_checkpoint) => latest_checkpoint,
+        Err(error) => return (Some(sequence_number), Err(error)),
+    };
+    if sequence_number > latest_checkpoint {
+        return match requested_digest {
+            Some(digest) => (None, Err(CheckpointNotFoundError::digest(digest).into())),
+            None => (
+                Some(sequence_number),
+                Err(CheckpointNotFoundError::sequence_number(sequence_number).into()),
+            ),
+        };
+    }
     if sequence_number < floor_before_reads {
         return (
             Some(sequence_number),
@@ -165,35 +175,20 @@ fn read_checkpoint(
     }
     (
         Some(sequence_number),
-        render_checkpoint(
-            service,
-            verified_summary,
-            read_mask,
-            admitted,
-            display_reads,
-        ),
+        render_checkpoint(service, verified_summary, read_mask),
     )
 }
 
-/// Renders `verified_summary`'s checkpoint. A checkpoint above the latest one is `NotFound`: the
-/// admitted height for a request the wait layer admitted (`admitted`), otherwise the node's
-/// latest executed checkpoint.
+/// Renders `verified_summary`'s checkpoint.
 fn render_checkpoint(
     service: &RpcService,
     verified_summary: VerifiedCheckpoint,
     read_mask: &FieldMaskTree,
-    admitted: Option<&AdmittedFloor>,
-    display_reads: &DisplayReads,
 ) -> Result<Checkpoint, RpcError> {
     let summary = verified_summary.data();
     let signature = verified_summary.auth_sig();
     let sequence_number = summary.sequence_number;
     let timestamp_ms = summary.timestamp_ms;
-
-    let latest_checkpoint = latest_visible_checkpoint(service, admitted)?;
-    if sequence_number > latest_checkpoint {
-        return Err(CheckpointNotFoundError::sequence_number(sequence_number).into());
-    }
 
     let mut checkpoint = Checkpoint::default();
 
@@ -255,11 +250,8 @@ fn render_checkpoint(
                 // multiplies one input checkpoint into thousands of per-event
                 // renders, each with its own `max_json_move_value_size` budget.
                 let mut json_budget = service.config.max_json_move_value_response_size();
-                let render_context = RenderContext::shared(
-                    &service.reader,
-                    Some(&checkpoint_data.object_set),
-                    display_reads,
-                );
+                let render_context =
+                    RenderContext::new(&service.reader, Some(&checkpoint_data.object_set));
                 checkpoint.transactions = checkpoint_data
                     .transactions
                     .into_iter()
@@ -472,5 +464,38 @@ mod tests {
         assert_eq!(admitted.response.checkpoint(), Some(0));
 
         assert_eq!(latest(None), Some(1));
+    }
+
+    /// A request admitted at checkpoint 0 that looks up stored checkpoint 1 by digest gets the
+    /// answer a digest the node does not store gets, naming the digest and no sequence number,
+    /// also when the floor has risen above the admitted height.
+    #[test]
+    fn digest_above_the_admitted_height_answers_as_an_unknown_digest() {
+        let checkpoints = StubStore::two_checkpoints();
+        let stored_digest = checkpoints[1].summary.digest().to_string();
+        let unknown_digest = Digest::new([1; 32]).to_string();
+        for lowest_available_checkpoint in [0, 2] {
+            let service = StubStore {
+                lowest_available_checkpoint,
+                ..StubStore::with_checkpoints(checkpoints.clone())
+            }
+            .into_service();
+            let answer = |digest: &str| {
+                get_checkpoint(
+                    &service,
+                    request(CheckpointId::Digest(digest.to_owned())),
+                    Some(admitted_at(0)),
+                )
+                .unwrap_err()
+                .into_status_proto()
+            };
+            let digest_named = |digest: &str| {
+                RpcError::from(CheckpointNotFoundError::digest(digest.parse().unwrap()))
+                    .into_status_proto()
+            };
+
+            assert_eq!(answer(&stored_digest), digest_named(&stored_digest));
+            assert_eq!(answer(&unknown_digest), digest_named(&unknown_digest));
+        }
     }
 }

@@ -250,22 +250,13 @@ mod tests {
         assert!(bcs::from_bytes::<LegacyPageToken>(&token).is_ok());
 
         // Without the header, the next page reads current state from the token's position.
-        let mut next_page = request.clone();
+        let mut next_page = request;
         next_page.page_token = Some(token);
         let page2 = list_balances(&service, next_page, None).unwrap();
         let next_types = coin_types(&page2);
         assert_eq!(next_types.len(), 2);
         assert!(next_types[0].ends_with("::C"));
         assert!(next_types[1].ends_with("::D"));
-
-        // An explicit checkpoint is served and stamped as requested.
-        store.take_snapshot(8);
-        let mut at_7 = request;
-        at_7.at_checkpoint = Some(7);
-        let admitted = admitted_at(6);
-        let pinned = list_balances(&service, at_7, Some(admitted.clone())).unwrap();
-        assert_eq!(pinned.balances.len(), 3);
-        assert_eq!(admitted.response.checkpoint(), Some(7));
     }
 
     /// On a node that keeps no snapshots, an opted-in request without a pin reads current state

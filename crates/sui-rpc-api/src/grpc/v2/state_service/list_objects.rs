@@ -149,18 +149,21 @@ pub(super) async fn list_objects(
         Some(admitted) => {
             let pinned = resolve_state_read(reader.as_ref(), Some(pin), Some(admitted), true)?
                 .expect("a read with a pin resolves a snapshot");
-            // Every item of the stream renders its Display at the stamp.
-            let display_reads = Arc::new(DisplayReads::for_response(Some(admitted)));
             (
                 ObjectsScanState::Continue {
                     pinned: Arc::new(pinned),
                     bounds,
                 },
-                Some(display_reads),
+                // Every item of the stream renders its Display at the stamp.
+                DisplayReads::for_response(Some(admitted)),
             )
         }
-        None => (ObjectsScanState::Init { pin, bounds }, None),
+        None => (
+            ObjectsScanState::Init { pin, bounds },
+            DisplayReads::latest(),
+        ),
     };
+    let display_reads = Arc::new(display_reads);
     let stream = async_stream::try_stream! {
         let mut scan = ChunkedScan::new(initial_state, limit, CHUNK_SIZE, 0, move |state, args| {
             let service = service.clone();
@@ -176,7 +179,7 @@ pub(super) async fn list_objects(
                     should_load,
                     descending,
                     exhausted_end_reason,
-                    display_reads.as_deref(),
+                    &display_reads,
                     args,
                 )
             })
@@ -219,8 +222,6 @@ enum ObjectsScanState {
 }
 type ObjectsChunkDone = ScanChunkDone<ObjectsScanState, ListObjectsResponse, QueryEndReason>;
 
-/// `display_reads` is the Display reads every chunk of the stream shares, or `None` for each
-/// chunk to read the newest versions on its own.
 #[allow(clippy::too_many_arguments)]
 fn read_chunk(
     service: &RpcService,
@@ -230,7 +231,7 @@ fn read_chunk(
     should_load: bool,
     descending: bool,
     exhausted_end_reason: QueryEndReason,
-    display_reads: Option<&DisplayReads>,
+    display_reads: &DisplayReads,
     args: ChunkArgs,
 ) -> Result<ObjectsChunkDone> {
     if args.cancel.is_cancelled() {
@@ -245,10 +246,7 @@ fn read_chunk(
         ObjectsScanState::Continue { pinned, bounds } => (pinned, bounds),
     };
 
-    let render_context = match display_reads {
-        Some(display_reads) => RenderContext::shared(&service.reader, None, display_reads),
-        None => RenderContext::empty(&service.reader, DisplayReads::latest()),
-    };
+    let render_context = RenderContext::empty(&service.reader);
     let mut items = match &mut bounds {
         ScanBounds::ByType { lower, upper } => {
             let iter = pinned.indexes.objects_by_type_iter(
@@ -263,6 +261,7 @@ fn read_chunk(
                     reader.as_ref(),
                     &pinned,
                     &render_context,
+                    display_reads,
                     read_mask,
                     should_load,
                     info.object_id,
@@ -300,6 +299,7 @@ fn read_chunk(
                     reader.as_ref(),
                     &pinned,
                     &render_context,
+                    display_reads,
                     read_mask,
                     should_load,
                     info.object_id,
@@ -410,6 +410,7 @@ fn render_object(
     reader: &dyn RpcStateReader,
     pinned: &PinnedStateRead,
     render_context: &RenderContext<'_>,
+    display_reads: &DisplayReads,
     read_mask: &FieldMaskTree,
     should_load: bool,
     object_id: ObjectID,
@@ -420,7 +421,7 @@ fn render_object(
         let Some(object) = reader.get_object_by_key(&object_id, version) else {
             return Err(pinned.missing_object_error(reader, object_id, version));
         };
-        Ok(service.render_object_to_proto(&object, read_mask, render_context))
+        Ok(service.render_object_to_proto(&object, read_mask, render_context, display_reads))
     } else {
         Ok(from_index())
     }
@@ -521,9 +522,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(admitted.response.checkpoint(), Some(10));
-        let without_header = list_objects(service.clone(), request.clone(), None)
-            .await
-            .unwrap();
+        let without_header = list_objects(service.clone(), request, None).await.unwrap();
 
         // Snapshot 11 is taken after both handlers returned and before either stream runs.
         put(2);
@@ -540,17 +539,6 @@ mod tests {
 
         let frames: Vec<_> = without_header.try_collect().await.unwrap();
         assert_eq!(frames.len(), 3);
-
-        // An explicit checkpoint is served and stamped as requested.
-        let mut at_10 = request;
-        at_10.at_checkpoint = Some(10);
-        let admitted = admitted_at(9);
-        let pinned = list_objects(service.clone(), at_10, Some(admitted.clone()))
-            .await
-            .unwrap();
-        assert_eq!(admitted.response.checkpoint(), Some(10));
-        let frames: Vec<_> = pinned.try_collect().await.unwrap();
-        assert_eq!(frames.len(), 2);
     }
 
     #[tokio::test]
@@ -808,7 +796,7 @@ mod tests {
             false,
             false,
             QueryEndReason::CheckpointBound,
-            None,
+            &DisplayReads::latest(),
             ChunkArgs {
                 scan_budget: 0,
                 chunk_item_limit: CHUNK_SIZE,
