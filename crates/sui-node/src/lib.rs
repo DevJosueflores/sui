@@ -3134,6 +3134,9 @@ async fn build_http_servers(
                 .get_checkpoint_store()
                 .subscribe_highest_executed_checkpoint(),
             index_progress: embedded_rpc_store.map(|embedded| embedded.index_progress()),
+            live_index_commits: embedded_rpc_store
+                .map(|embedded| embedded.live_index_commits())
+                .unwrap_or_default(),
         });
 
         if let Some(transaction_orchestrator) = transaction_orchestrator {
