@@ -780,17 +780,25 @@ fn object_at_checkpoint(
 }
 
 /// Whether `transaction` is in a checkpoint at or below `checkpoint`. A transaction with no
-/// checkpoint recorded is either pruned, which deletes its effects with the record in one write,
-/// so it is in a checkpoint below every one this node answers for, or not in a checkpoint this
-/// node has finished executing yet, with its effects present.
+/// checkpoint recorded is either one this node has executed in its current epoch, whose
+/// checkpoint it has not finished executing (the epoch records the transaction before any of its
+/// outputs is visible), so it is not; or one from an earlier epoch whose record was pruned, below
+/// every checkpoint this node answers for. The record is read again in the second case, so a
+/// transaction finalized in the last checkpoint of an epoch that ended between the reads is
+/// placed by its checkpoint. A store that cannot tell answers `false`.
 pub(crate) fn written_at_or_before(
     reader: &dyn RpcStateReader,
     transaction: &TransactionDigest,
     checkpoint: u64,
 ) -> bool {
-    match reader.get_transaction_checkpoint(transaction) {
-        Some(written) => written <= checkpoint,
-        None => reader.get_transaction_effects(transaction).is_none(),
+    if let Some(written) = reader.get_transaction_checkpoint(transaction) {
+        return written <= checkpoint;
+    }
+    match reader.executed_in_current_epoch(transaction) {
+        Some((_, false)) => reader
+            .get_transaction_checkpoint(transaction)
+            .is_none_or(|written| written <= checkpoint),
+        Some((_, true)) | None => false,
     }
 }
 
@@ -934,6 +942,37 @@ pub(crate) mod tests {
     use super::*;
     // Tests in other modules import the helpers from here.
     pub(crate) use super::assert_refusal;
+
+    /// A transaction placed by its recorded checkpoint, one whose record was pruned in an
+    /// earlier epoch, and one executing now in the current epoch: its outputs are visible before
+    /// its effects and its checkpoint record are written, so a version it wrote is visible at no
+    /// checkpoint yet.
+    #[test]
+    fn written_at_or_before_tells_a_transaction_in_flight_from_a_pruned_one() {
+        use sui_types::storage::ReadStore;
+
+        let checkpoints = crate::stub_store::StubStore::two_checkpoints();
+        let in_checkpoint_1 = *checkpoints[1].transactions[0].effects.transaction_digest();
+        let mut store = crate::stub_store::StubStore::with_checkpoints(checkpoints);
+        let pruned = TransactionDigest::new([1; 32]);
+        let in_flight = TransactionDigest::new([2; 32]);
+        store.current_epoch = Some((0, vec![in_checkpoint_1, in_flight]));
+
+        assert!(!written_at_or_before(&store, &in_checkpoint_1, 0));
+        assert!(written_at_or_before(&store, &in_checkpoint_1, 1));
+
+        assert!(store.get_transaction_effects(&pruned).is_none());
+        assert!(written_at_or_before(&store, &pruned, 0));
+
+        // Its effects are absent as well, as between writing its outputs and its effects.
+        assert!(store.get_transaction_effects(&in_flight).is_none());
+        assert!(!written_at_or_before(&store, &in_flight, u64::MAX));
+
+        // A store that cannot tell places neither.
+        store.current_epoch = None;
+        assert!(!written_at_or_before(&store, &pruned, u64::MAX));
+        assert!(written_at_or_before(&store, &in_checkpoint_1, 1));
+    }
 
     #[test]
     fn dedup_checkpoint_timestamps_fetches_sorted_unique_checkpoints_once() {
