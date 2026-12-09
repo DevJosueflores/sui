@@ -13,7 +13,7 @@ use sui_types::base_types::TransactionDigest;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::storage::ObjectKey;
 use sui_types::storage::error::{Error as StorageError, Result};
-use sui_types::storage::{RpcIndexes, RpcStateReader};
+use sui_types::storage::{ObjectOrTombstone, RpcIndexes, RpcStateReader};
 use tap::Pipe;
 
 use crate::ErrorDetails;
@@ -681,8 +681,8 @@ impl From<TransactionNotFoundError> for crate::RpcError {
 }
 
 /// The objects one response's Display renders read: each type's Display object, and every object
-/// a template loads. Each object is read once per response, so every render in it sees the same
-/// version.
+/// a template loads. Each object is read once per response while the reads fit in
+/// [`DISPLAY_READS_CACHE_BYTES`], so every render in it sees the same version.
 ///
 /// - [`Self::latest`] reads each object's newest version. A response that reads live state is
 ///   stamped with the execution watermark, read after it, which covers them.
@@ -690,13 +690,20 @@ impl From<TransactionNotFoundError> for crate::RpcError {
 ///   opted-in response is stamped with, so the stamp covers its Display too. The newest version
 ///   is used when the transaction that wrote it is in a checkpoint at or below it; otherwise the
 ///   object's version at the checkpoint comes from the rpc indexes, as `at_checkpoint` reads do.
-///   An object the node cannot read at the checkpoint (no rpc indexes, the indexes below it, or
-///   the version pruned) fails the render that needs it, which carries the reason in its
-///   `errors`, and not the request.
+///   An object the node cannot read at the checkpoint (no rpc indexes, no object version
+///   history, the indexes below it, or the version pruned) fails the render that needs it, which
+///   carries the reason in its `errors`, and not the request.
 #[derive(Debug)]
 pub(crate) struct DisplayReads {
     at_checkpoint: Option<u64>,
-    read: std::sync::Mutex<HashMap<ObjectID, Result<Option<sui_types::object::Object>, String>>>,
+    cache: std::sync::Mutex<DisplayReadsCache>,
+}
+
+/// The reads one [`DisplayReads`] keeps, and the bytes they hold.
+#[derive(Debug, Default)]
+struct DisplayReadsCache {
+    reads: HashMap<ObjectID, Result<Option<sui_types::object::Object>, String>>,
+    bytes: usize,
 }
 
 impl DisplayReads {
@@ -718,7 +725,7 @@ impl DisplayReads {
     fn new(at_checkpoint: Option<u64>) -> Self {
         Self {
             at_checkpoint,
-            read: Default::default(),
+            cache: Default::default(),
         }
     }
 
@@ -728,7 +735,7 @@ impl DisplayReads {
         state: &StateReader,
         id: ObjectID,
     ) -> Result<Option<sui_types::object::Object>, String> {
-        if let Some(read) = self.read.lock().unwrap().get(&id) {
+        if let Some(read) = self.cache.lock().unwrap().reads.get(&id) {
             return read.clone();
         }
         let read = match self.at_checkpoint {
@@ -740,19 +747,45 @@ impl DisplayReads {
                 )
             }),
         };
-        let mut cached = self.read.lock().unwrap();
-        // An object's version as of a checkpoint never changes, so past the bound a read as of a
-        // checkpoint is made again instead of cached: one stream shares these reads and can
-        // render any number of items. Newest-version reads serve one response, which bounds them.
-        if self.at_checkpoint.is_none() || cached.len() < MAX_CACHED_DISPLAY_READS {
-            cached.insert(id, read.clone());
+        let size = DISPLAY_READ_ENTRY_BYTES
+            + match &read {
+                Ok(Some(object)) => object.object_size_for_gas_metering(),
+                Ok(None) => 0,
+                Err(error) => error.len(),
+            };
+        let mut cache = self.cache.lock().unwrap();
+        // A concurrent render may have cached `id` since the lookup above; its read is the one
+        // every other render of this response has seen.
+        if let Some(cached) = cache.reads.get(&id) {
+            return cached.clone();
+        }
+        if cache.bytes + size <= DISPLAY_READS_CACHE_BYTES {
+            cache.bytes += size;
+            cache.reads.insert(id, read.clone());
         }
         read
     }
 }
 
-/// How many objects one [`DisplayReads`] as of a checkpoint keeps.
-const MAX_CACHED_DISPLAY_READS: usize = 1024;
+/// How many bytes one [`DisplayReads`] keeps: [`DISPLAY_READ_ENTRY_BYTES`] per object, plus the
+/// object's
+/// [`Object::object_size_for_gas_metering`](sui_types::object::Object::object_size_for_gas_metering)
+/// or the error's length. One stream shares the reads of a checkpoint and can render any number
+/// of items, and one response can load any number of objects through its templates. Past the
+/// budget, an object that is not kept is read again each time a render needs it.
+///
+/// A read of [`DisplayReads::at_checkpoint`] made again never returns a different version, but
+/// it can fail where the first read succeeded: the node has pruned the checkpoint since, or the
+/// node keeps no object version history and the object has changed since. A read of
+/// [`DisplayReads::latest`] made again can return a newer version than an earlier render of the
+/// same response saw. The objects kept before the budget ran out are rendered at one version
+/// throughout the response.
+const DISPLAY_READS_CACHE_BYTES: usize = 16 << 20;
+
+/// The bytes one entry of [`DisplayReads`] costs before its object or error: its key and its
+/// slot in the map.
+const DISPLAY_READ_ENTRY_BYTES: usize = std::mem::size_of::<ObjectID>()
+    + std::mem::size_of::<Result<Option<sui_types::object::Object>, String>>();
 
 /// Object `id` as of the end of `checkpoint`, for [`DisplayReads::at_checkpoint`].
 fn object_at_checkpoint(
@@ -760,32 +793,60 @@ fn object_at_checkpoint(
     id: ObjectID,
     checkpoint: u64,
 ) -> Result<Option<sui_types::object::Object>, crate::RpcError> {
-    use sui_types::storage::ObjectOrTombstone;
-
     let reader = state.inner();
     let newest = match reader.get_object(&id) {
-        Some(object) => Some(object),
+        Some(object) => ObjectOrTombstone::Object(object),
         None => match reader.get_latest_object_or_tombstone(&id)? {
             // No version at all: the object never existed, or its removal was pruned, which
             // happens only below every checkpoint this node answers for.
             None => return Ok(None),
-            Some(ObjectOrTombstone::Object(object)) => Some(object),
-            Some(ObjectOrTombstone::Tombstone(_)) => None,
+            Some(newest) => newest,
         },
     };
-    if let Some(object) = newest
-        && written_at_or_before(reader.as_ref(), &object.previous_transaction, checkpoint)
-    {
-        return Ok(Some(object));
-    }
+    let newest = match newest {
+        ObjectOrTombstone::Object(object)
+            if written_at_or_before(reader.as_ref(), &object.previous_transaction, checkpoint) =>
+        {
+            return Ok(Some(object));
+        }
+        newest => newest,
+    };
     let upper_bound = state.at_checkpoint_upper_bound()?;
-    let object = state
-        .get_object_version_at_checkpoint(id, checkpoint, &upper_bound)?
-        .and_then(|version| reader.get_object_by_key(&id, version));
+    let version = state.get_object_version_at_checkpoint(id, checkpoint, &upper_bound)?;
+    let object = if reader.retains_object_version_history() {
+        // A version the index names that the store does not hold as a live object is the
+        // deletion or wrap it records: the lower bound below keeps every version at `checkpoint`.
+        Ok(version.and_then(|version| reader.get_object_by_key(&id, version)))
+    } else {
+        object_from_newest_entry(version, newest)
+    };
     state.at_checkpoint_lower_bound()?.check(checkpoint)?;
-    // A version the index names that the store does not hold as a live object is the deletion or
-    // wrap it records: the lower bound above keeps every version at `checkpoint`.
-    Ok(object)
+    object
+}
+
+/// The object as of the end of a checkpoint on a node without object version history, which
+/// keeps only each object's newest entry, live or a tombstone. `version_at_checkpoint` is the
+/// version the rpc index records for the checkpoint, and `newest` is the newest entry.
+///
+/// `None` if the object did not exist at the checkpoint, or if the index names the removal that
+/// `newest` records. The newest live object if the index names its version. Any other version is
+/// refused as [`version_not_retained`], even while the store still holds it, so the answer does
+/// not change as the node deletes replaced versions. A removal with V1 effects, which the index
+/// can record below the tombstone's version, is refused the same way.
+fn object_from_newest_entry(
+    version_at_checkpoint: Option<SequenceNumber>,
+    newest: ObjectOrTombstone,
+) -> Result<Option<sui_types::object::Object>, crate::RpcError> {
+    match (version_at_checkpoint, newest) {
+        (None, _) => Ok(None),
+        (Some(version), ObjectOrTombstone::Object(object)) if object.version() == version => {
+            Ok(Some(object))
+        }
+        (Some(version), ObjectOrTombstone::Tombstone((_, removed, _))) if removed == version => {
+            Ok(None)
+        }
+        (Some(_), _) => Err(version_not_retained()),
+    }
 }
 
 /// Whether `transaction` is in a checkpoint at or below `checkpoint`. A transaction with no
@@ -1023,6 +1084,75 @@ pub(crate) mod tests {
                 .unwrap()
                 .version(),
             mutated_in_1.version()
+        );
+    }
+
+    /// On a node without object version history, a Display read pinned to a checkpoint is
+    /// answered from the object's newest entry: the newest version if it was written at or
+    /// below the checkpoint or the index names it, no object if the index names none or names
+    /// the removal the tombstone records, and `VERSION_NOT_RETAINED` for any older version,
+    /// rather than that the object does not exist.
+    #[test]
+    fn display_reads_without_version_history_answer_from_the_newest_entry() {
+        let checkpoints = crate::stub_store::StubStore::two_checkpoints();
+        let written_in_1 = *checkpoints[1].transactions[0].effects.transaction_digest();
+        let mut store = crate::stub_store::StubStore {
+            retains_object_version_history: false,
+            ..crate::stub_store::StubStore::with_checkpoints(checkpoints)
+        };
+        let newest = store
+            .objects
+            .iter_mut()
+            .max_by_key(|object| object.version())
+            .unwrap();
+        newest.previous_transaction = written_in_1;
+        let mutated_in_1 = newest.clone();
+        let id = mutated_in_1.id();
+        let state = StateReader::new(Arc::new(store));
+        let at_1 = DisplayReads::at_checkpoint(1).object(&state, id).unwrap();
+        assert_eq!(at_1.unwrap().version(), mutated_in_1.version());
+
+        let version = |value| SequenceNumber::from_u64(value);
+        let live = || {
+            sui_types::object::Object::with_id_owner_version_for_testing(
+                id,
+                version(5),
+                sui_types::object::Owner::Immutable,
+            )
+        };
+        let tombstone = || {
+            ObjectOrTombstone::Tombstone((
+                id,
+                version(5),
+                sui_types::digests::ObjectDigest::OBJECT_DIGEST_DELETED,
+            ))
+        };
+
+        // Created after the checkpoint, or removed in a pruned checkpoint.
+        assert_eq!(
+            object_from_newest_entry(None, ObjectOrTombstone::Object(live())).unwrap(),
+            None
+        );
+        assert_eq!(object_from_newest_entry(None, tombstone()).unwrap(), None);
+        assert_eq!(
+            object_from_newest_entry(Some(version(5)), ObjectOrTombstone::Object(live()))
+                .unwrap()
+                .unwrap()
+                .version(),
+            version(5)
+        );
+        // Removed at or before the checkpoint.
+        assert_eq!(
+            object_from_newest_entry(Some(version(5)), tombstone()).unwrap(),
+            None
+        );
+        // An older version, which the node deleted when the newest entry replaced it.
+        assert_version_not_retained(
+            object_from_newest_entry(Some(version(3)), ObjectOrTombstone::Object(live()))
+                .unwrap_err(),
+        );
+        assert_version_not_retained(
+            object_from_newest_entry(Some(version(3)), tombstone()).unwrap_err(),
         );
     }
 
