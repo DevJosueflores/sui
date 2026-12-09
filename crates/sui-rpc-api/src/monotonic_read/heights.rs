@@ -209,10 +209,14 @@ impl super::layer::MonotonicReadStore for FullnodeStore {
         self.0.get_execution_watermark().map_err(|e| e.to_string())
     }
 
-    fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)> {
+    fn checkpoint_summary(&self, checkpoint: u64) -> Option<super::layer::StampSummary> {
         self.0
             .get_checkpoint_by_sequence_number(checkpoint)
-            .map(|summary| (summary.epoch(), summary.timestamp_ms))
+            .map(|summary| super::layer::StampSummary {
+                epoch: summary.epoch(),
+                timestamp_ms: summary.timestamp_ms,
+                ends_epoch: summary.end_of_epoch_data.is_some(),
+            })
     }
 
     fn group_height_now(&self, group: MethodGroup) -> Option<GroupHeight> {

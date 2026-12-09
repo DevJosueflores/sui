@@ -211,18 +211,22 @@ mod tests {
 
     /// Checkpoint 1 ends epoch 0, so once it has executed the live system state is in epoch 1
     /// at epoch 1's version. A request admitted at 1 is answered as of epoch 0: epoch 1's version
-    /// is `NotFound` and epoch 0's is served, both with the admitted stamp. A request without the
-    /// header is served epoch 1's version.
+    /// is `NotFound` and epoch 0's is served, both with the admitted stamp. A live answer at
+    /// checkpoint 1 is stamped 2 (see `Admission::stamp`), and a request admitted at 2, epoch 1's
+    /// first checkpoint, is served epoch 1's version. A request without the header is served
+    /// epoch 1's version.
     #[test]
     fn next_epoch_version_is_not_found_at_an_end_of_epoch_checkpoint() {
         let current = ProtocolVersion::MAX.as_u64();
         let previous = current - 1;
-        let (_dir, service) = rpc_store_service(
-            &checkpoints_ending_epoch_0(current),
-            1,
-            current,
-            &[(0, previous)],
-        );
+        let mut checkpoints = checkpoints_ending_epoch_0(current);
+        let mut first_of_epoch_1 = checkpoints[1].clone();
+        first_of_epoch_1.summary.sequence_number = 2;
+        first_of_epoch_1.summary.epoch = 1;
+        first_of_epoch_1.summary.auth_sig_mut_for_testing().epoch = 1;
+        first_of_epoch_1.summary.end_of_epoch_data = None;
+        checkpoints.push(first_of_epoch_1);
+        let (_dir, service) = rpc_store_service(&checkpoints, 1, current, &[(0, previous)]);
 
         let admitted = admitted_at(1);
         let error = get_protocol_config(&service, request(Some(current)), Some(admitted.clone()))
@@ -238,6 +242,15 @@ mod tests {
             Some(previous)
         );
         assert_eq!(admitted.response.checkpoint(), Some(1));
+
+        let admitted = admitted_at(2);
+        let response =
+            get_protocol_config(&service, request(Some(current)), Some(admitted.clone())).unwrap();
+        assert_eq!(
+            response.protocol_config.unwrap().protocol_version,
+            Some(current)
+        );
+        assert_eq!(admitted.response.checkpoint(), Some(2));
 
         let response = get_protocol_config(&service, request(Some(current)), None).unwrap();
         assert_eq!(

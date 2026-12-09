@@ -49,12 +49,22 @@ pub(crate) trait MonotonicReadStore: Send + Sync {
     /// checkpoint bounds this node's live state.
     fn execution_watermark(&self) -> Result<Option<u64>, String>;
 
-    /// The epoch and timestamp, in milliseconds, of `checkpoint`, if this node holds its summary.
-    fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)>;
+    /// The epoch, timestamp and end-of-epoch flag of `checkpoint`, if this node holds its
+    /// summary.
+    fn checkpoint_summary(&self, checkpoint: u64) -> Option<StampSummary>;
 
     /// `group`'s height computed from the stores now, as the heights task would publish it.
     /// `None` for a group the stores do not give (Streams), or if the read fails.
     fn group_height_now(&self, group: MethodGroup) -> Option<GroupHeight>;
+}
+
+/// What the stamp headers need from a checkpoint's summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StampSummary {
+    pub epoch: u64,
+    pub timestamp_ms: u64,
+    /// Whether the checkpoint is the last of its epoch.
+    pub ends_epoch: bool,
 }
 
 /// Holds each opted-in request until the height of its method's group reaches the request's
@@ -342,38 +352,57 @@ impl Admission {
     /// live state, the execution watermark read now, after the answer. An answer that read live
     /// state on a node where no checkpoint bounds it, or whose watermark cannot be read, gets no
     /// stamp, which claims nothing.
+    ///
+    /// When the watermark is the last checkpoint X of epoch E, the change-epoch transaction in X
+    /// may already have put live state in epoch E + 1, so the answer can report epoch E + 1 or
+    /// its protocol version. A request that names that epoch or version is answered as of its
+    /// stamp's epoch, which is E + 1 only from checkpoint X + 1 on, so the answer is stamped
+    /// X + 1: a client that raises its floor from it waits for the node to start epoch E + 1. The
+    /// node may not hold X + 1's summary yet, so the headers carry epoch E + 1 and X's timestamp.
     fn stamp(
         &self,
         group: MethodGroup,
         response_height: &ResponseHeight,
         headers: &mut HeaderMap,
     ) -> Stamped {
-        let stamp = match response_height.checkpoint() {
-            Some(checkpoint) => checkpoint,
-            None => {
-                let watermark = match self.store.execution_watermark() {
-                    Ok(Some(watermark)) => watermark.max(response_height.served()),
-                    Ok(None) => return Stamped::LiveStateUnbounded,
-                    Err(e) => {
-                        tracing::warn!(
-                            "failed to read the execution watermark to stamp an answer: {e}"
-                        );
-                        return Stamped::WatermarkUnreadable;
-                    }
-                };
-                if let Some(metrics) = &self.metrics
-                    && let GroupHeight::Ready(history) =
-                        *self.heights.get(MethodGroup::History).borrow()
-                {
-                    metrics
-                        .execution_watermark_lead_checkpoints
-                        .with_label_values(&[group.as_str()])
-                        .observe(watermark.saturating_sub(history) as f64);
-                }
-                watermark
+        if let Some(checkpoint) = response_height.checkpoint() {
+            let summary = self.store.checkpoint_summary(checkpoint);
+            insert_checkpoint_headers(
+                headers,
+                checkpoint,
+                summary.map(|summary| (summary.epoch, summary.timestamp_ms)),
+            );
+            return Stamped::Yes;
+        }
+
+        let watermark = match self.store.execution_watermark() {
+            Ok(Some(watermark)) => watermark.max(response_height.served()),
+            Ok(None) => return Stamped::LiveStateUnbounded,
+            Err(e) => {
+                tracing::warn!("failed to read the execution watermark to stamp an answer: {e}");
+                return Stamped::WatermarkUnreadable;
             }
         };
-        insert_checkpoint_headers(headers, stamp, self.store.epoch_and_timestamp_ms(stamp));
+        if let Some(metrics) = &self.metrics
+            && let GroupHeight::Ready(history) = *self.heights.get(MethodGroup::History).borrow()
+        {
+            metrics
+                .execution_watermark_lead_checkpoints
+                .with_label_values(&[group.as_str()])
+                .observe(watermark.saturating_sub(history) as f64);
+        }
+        match self.store.checkpoint_summary(watermark) {
+            Some(summary) if summary.ends_epoch => insert_checkpoint_headers(
+                headers,
+                watermark + 1,
+                Some((summary.epoch + 1, summary.timestamp_ms)),
+            ),
+            summary => insert_checkpoint_headers(
+                headers,
+                watermark,
+                summary.map(|summary| (summary.epoch, summary.timestamp_ms)),
+            ),
+        }
         Stamped::Yes
     }
 
@@ -533,12 +562,16 @@ const LEAD_BUCKETS: &[f64] = &[
 ];
 
 /// A store whose execution watermark and group heights a test sets. Checkpoint N is in epoch
-/// N / 10, at N * 1000 ms. While `execution_watermark` is `None`, no checkpoint bounds live state.
+/// N / 10, at N * 1000 ms; it ends its epoch if it is `epoch_ends_at`, and the store holds its
+/// summary unless it is above `summaries_through`. While `execution_watermark` is `None`, no
+/// checkpoint bounds live state.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestStore {
     pub execution_watermark: std::sync::Mutex<Option<u64>>,
     pub group_height_now: std::sync::Mutex<Option<GroupHeight>>,
+    pub epoch_ends_at: std::sync::Mutex<Option<u64>>,
+    pub summaries_through: std::sync::Mutex<Option<u64>>,
 }
 
 #[cfg(test)]
@@ -547,8 +580,20 @@ impl MonotonicReadStore for TestStore {
         Ok(*self.execution_watermark.lock().unwrap())
     }
 
-    fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)> {
-        Some((checkpoint / 10, checkpoint * 1000))
+    fn checkpoint_summary(&self, checkpoint: u64) -> Option<StampSummary> {
+        if self
+            .summaries_through
+            .lock()
+            .unwrap()
+            .is_some_and(|through| checkpoint > through)
+        {
+            return None;
+        }
+        Some(StampSummary {
+            epoch: checkpoint / 10,
+            timestamp_ms: checkpoint * 1000,
+            ends_epoch: *self.epoch_ends_at.lock().unwrap() == Some(checkpoint),
+        })
     }
 
     fn group_height_now(&self, _group: MethodGroup) -> Option<GroupHeight> {
@@ -1002,6 +1047,59 @@ mod tests {
         let response = respond("3", |_| tonic::Code::Ok).await;
         assert!(tonic::Status::from_header_map(response.headers()).is_some());
         assert_eq!(stamp(&response), None);
+    }
+
+    /// While the watermark is the last checkpoint of epoch 0 (9) and the node holds no summary
+    /// above it, an answer that read live state is stamped with epoch 1's first checkpoint (10),
+    /// with epoch 1 and checkpoint 9's timestamp; an answer served at 9 keeps 9. A request whose
+    /// floor was raised to 10 waits for the node to reach 10 instead of being answered at 9.
+    #[tokio::test(start_paused = true)]
+    async fn live_answers_at_an_epochs_last_checkpoint_are_stamped_with_the_next_epochs_first() {
+        let heights = &heights(Some(9));
+        let store = Arc::new(TestStore::default());
+        *store.execution_watermark.lock().unwrap() = Some(9);
+        *store.epoch_ends_at.lock().unwrap() = Some(9);
+        *store.summaries_through.lock().unwrap() = Some(9);
+        let request = |floor: &'static str, handler: Handler| {
+            let store = store.clone();
+            async move {
+                respond_with(
+                    heights,
+                    store,
+                    true,
+                    GET_CHECKPOINT,
+                    &[(X_SUI_MIN_CHECKPOINT, floor)],
+                    handler,
+                )
+                .await
+            }
+        };
+
+        let response = request("3", |admitted| {
+            admitted.response.read_live_state();
+            tonic::Code::Ok
+        })
+        .await;
+        assert_eq!(stamp(&response), Some(10));
+        let headers = response.headers();
+        assert_eq!(headers.get(X_SUI_EPOCH).unwrap(), "1");
+        assert_eq!(headers.get(X_SUI_TIMESTAMP_MS).unwrap(), "9000");
+        assert!(headers.get(sui_rpc::headers::X_SUI_TIMESTAMP).is_some());
+
+        let response = request("3", |_| tonic::Code::Ok).await;
+        assert_eq!(stamp(&response), Some(9));
+        assert_eq!(response.headers().get(X_SUI_EPOCH).unwrap(), "0");
+
+        let mut response = Box::pin(request("10", |_| tonic::Code::Ok));
+        tokio::time::timeout(Duration::from_millis(50), &mut response)
+            .await
+            .expect_err("held until the node reaches the next epoch's first checkpoint");
+        *store.summaries_through.lock().unwrap() = Some(10);
+        heights.send_replace(GroupHeight::Ready(10));
+        let response = response.await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_none());
+        assert_eq!(stamp(&response), Some(10));
+        assert_eq!(response.headers().get(X_SUI_EPOCH).unwrap(), "1");
     }
 
     /// A response whose HTTP status is not `200` is not a gRPC answer, even without
