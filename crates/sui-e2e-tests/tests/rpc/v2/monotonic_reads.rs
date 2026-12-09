@@ -16,6 +16,7 @@ use sui_rpc::proto::sui::rpc::v2::GetCheckpointResponse;
 use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
 use sui_rpc::proto::sui::rpc::v2::GetTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::ListTransactionsRequest;
+use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
 use sui_rpc_api::monotonic_read::X_SUI_MIN_CHECKPOINT;
 use test_cluster::TestCluster;
@@ -286,8 +287,9 @@ fn stamp(metadata: &tonic::metadata::MetadataMap) -> Option<u64> {
 }
 
 /// An opted-in answer carries the checkpoint it is bounded by: `GetCheckpoint` for the latest
-/// checkpoint returns exactly the checkpoint it is stamped with, a listing is stamped when it
-/// opens, a refusal carries no stamp, and the epoch and timestamp headers are those of the stamp.
+/// checkpoint returns exactly the checkpoint it is stamped with, and its epoch and timestamp
+/// headers are those of that checkpoint. A listing lists nothing above its stamp and ends there
+/// with `LEDGER_TIP`. A refusal carries no stamp.
 #[sim_test]
 async fn opted_in_answers_are_stamped_with_their_bound() {
     const WAIT: Duration = Duration::from_secs(30);
@@ -298,56 +300,57 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
     })
     .await;
 
+    let mut height = 0;
     for _ in 0..10 {
-        let response = client
+        let (metadata, response, _) = client
             .get_checkpoint(at_floor(
-                GetCheckpointRequest::latest()
-                    .with_read_mask(FieldMask::from_paths(["sequence_number", "summary.epoch"])),
+                GetCheckpointRequest::latest().with_read_mask(FieldMask::from_paths([
+                    "sequence_number",
+                    "summary.epoch",
+                    "summary.timestamp",
+                ])),
                 "0",
             ))
             .await
-            .unwrap();
-        let height = stamp(response.metadata()).expect("an answer is stamped");
-        let checkpoint = response.into_inner().checkpoint.unwrap();
+            .unwrap()
+            .into_parts();
+        height = stamp(&metadata).expect("an answer is stamped");
+        let checkpoint = response.checkpoint.unwrap();
         assert_eq!(checkpoint.sequence_number.unwrap(), height);
+        let summary = checkpoint.summary.unwrap();
+        assert_eq!(
+            metadata.get("x-sui-epoch").unwrap().to_str().unwrap(),
+            summary.epoch.unwrap().to_string()
+        );
+        assert_eq!(
+            metadata.get("x-sui-timestamp").unwrap().to_str().unwrap(),
+            summary.timestamp.unwrap().to_string()
+        );
 
-        let transactions = client
-            .list_transactions(at_floor(
-                ListTransactionsRequest::default(),
-                &height.to_string(),
-            ))
+        let mut request = ListTransactionsRequest::default();
+        request.start_checkpoint = Some(height);
+        request.read_mask = Some(FieldMask::from_paths(["checkpoint"]));
+        let response = client
+            .list_transactions(at_floor(request, &height.to_string()))
             .await
             .unwrap();
-        assert!(stamp(transactions.metadata()).unwrap() >= height);
+        let listing_stamp = stamp(response.metadata()).expect("a listing is stamped");
+        let mut stream = response.into_inner();
+        let mut end_reason = None;
+        while let Some(frame) = stream.message().await.unwrap() {
+            if let Some(transaction) = frame.transaction {
+                let listed_at = transaction.checkpoint.unwrap();
+                assert!(
+                    listed_at <= listing_stamp,
+                    "listed at {listed_at}, stamped {listing_stamp}"
+                );
+            }
+            if let Some(end) = frame.end {
+                end_reason = Some(end.reason());
+            }
+        }
+        assert_eq!(end_reason, Some(QueryEndReason::LedgerTip));
     }
-
-    let response = client
-        .get_checkpoint(at_floor(latest_checkpoint(), "0"))
-        .await
-        .unwrap();
-    let height = stamp(response.metadata()).unwrap();
-    let summary = client
-        .get_checkpoint(
-            GetCheckpointRequest::by_sequence_number(height).with_read_mask(FieldMask::from_paths(
-                ["summary.epoch", "summary.timestamp"],
-            )),
-        )
-        .await
-        .unwrap()
-        .into_inner()
-        .checkpoint
-        .unwrap()
-        .summary
-        .unwrap();
-    let metadata = response.metadata();
-    assert_eq!(
-        metadata.get("x-sui-epoch").unwrap().to_str().unwrap(),
-        summary.epoch.unwrap().to_string()
-    );
-    assert_eq!(
-        metadata.get("x-sui-timestamp").unwrap().to_str().unwrap(),
-        summary.timestamp.unwrap().to_string()
-    );
 
     let status = client
         .get_checkpoint(at_floor(latest_checkpoint(), &(height + 1_000).to_string()))
@@ -367,6 +370,9 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
     let (_cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
         monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
+        // The execution watermark that stamps a live read can run ahead of the history indexes
+        // by more than the default lag while they catch up.
+        monotonic_read_max_lag_checkpoints: Some(10),
         ..Default::default()
     })
     .await;
@@ -390,11 +396,14 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
             .previous_transaction
             .unwrap();
 
+        // The floor holds the read until the node has executed the checkpoint that holds the
+        // object's previous transaction, which may still be executing when the object is read.
         let written_at = client
-            .get_transaction(
+            .get_transaction(at_floor(
                 GetTransactionRequest::new(&previous_transaction.parse().unwrap())
                     .with_read_mask(FieldMask::from_paths(["checkpoint"])),
-            )
+                &height.to_string(),
+            ))
             .await
             .unwrap()
             .into_inner()
