@@ -95,9 +95,9 @@ enum NewestSnapshot {
 struct FullnodeSources {
     /// A: the highest executed checkpoint.
     executed: u64,
-    /// W: the execution watermark, read last. Not a height any group waits on; the refresh
-    /// records how far it leads the History height.
-    execution_watermark: u64,
+    /// W: the execution watermark, read last, `None` when no checkpoint bounds live state. Not a
+    /// height any group waits on; the refresh records how far it leads the History height.
+    execution_watermark: Option<u64>,
     /// `None` on a node without the rpc indexes.
     indexes: Option<IndexSources>,
 }
@@ -204,7 +204,7 @@ impl FullnodeSources {
 pub(crate) struct FullnodeStore(pub Arc<dyn RpcStateReader>);
 
 impl super::layer::MonotonicReadStore for FullnodeStore {
-    fn execution_watermark(&self) -> Result<u64, String> {
+    fn execution_watermark(&self) -> Result<Option<u64>, String> {
         self.0.get_execution_watermark().map_err(|e| e.to_string())
     }
 
@@ -319,9 +319,11 @@ fn spawn_heights_task(
                     }
                     if let Some(metrics) = &metrics {
                         metrics.observe_refresh();
-                        if let GroupHeight::Ready(history) = history {
+                        if let GroupHeight::Ready(history) = history
+                            && let Some(execution_watermark) = sources.execution_watermark
+                        {
                             metrics.observe_execution_watermark_history_gap(
-                                sources.execution_watermark.saturating_sub(history),
+                                execution_watermark.saturating_sub(history),
                             );
                         }
                     }
@@ -417,7 +419,7 @@ mod tests {
     ) -> FullnodeSources {
         FullnodeSources {
             executed,
-            execution_watermark: executed,
+            execution_watermark: Some(executed),
             indexes: Some(IndexSources {
                 live_indexed,
                 indexed,
@@ -513,7 +515,7 @@ mod tests {
     fn node_without_indexes_waits_on_the_executed_height() {
         let heights = FullnodeSources {
             executed: 7,
-            execution_watermark: 7,
+            execution_watermark: Some(7),
             indexes: None,
         }
         .group_heights();

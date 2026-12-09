@@ -912,10 +912,11 @@ pub trait RpcStateReader: ReadStore + super::RuntimeObjectResolver + Send + Sync
     /// running on this node. Live object state and live index rows come from checkpoints at or
     /// below it, so a read of live state reports it, read after the data, as the checkpoint its
     /// answer is bounded by. Never below [`Self::get_highest_executed_checkpoint_seq_number`].
-    /// Defaults to that, for backends whose live state never runs ahead of their executed
-    /// checkpoint.
-    fn get_execution_watermark(&self) -> Result<CheckpointSequenceNumber> {
-        self.get_highest_executed_checkpoint_seq_number()
+    /// `None` when no checkpoint bounds live state: a node that runs consensus executes
+    /// transactions before any checkpoint holds them. Defaults to the executed checkpoint, for
+    /// backends whose live state never runs ahead of it.
+    fn get_execution_watermark(&self) -> Result<Option<CheckpointSequenceNumber>> {
+        self.get_highest_executed_checkpoint_seq_number().map(Some)
     }
 
     /// Returns the package source for layout resolution in RPC rendering. Renders keep parsed

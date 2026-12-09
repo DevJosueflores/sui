@@ -42,8 +42,9 @@ use crate::reader::not_ready;
 /// What the wait layer reads from the node's stores.
 pub(crate) trait MonotonicReadStore: Send + Sync {
     /// The execution watermark (see
-    /// [`sui_types::storage::RpcStateReader::get_execution_watermark`]).
-    fn execution_watermark(&self) -> Result<u64, String>;
+    /// [`sui_types::storage::RpcStateReader::get_execution_watermark`]), `None` when no
+    /// checkpoint bounds this node's live state.
+    fn execution_watermark(&self) -> Result<Option<u64>, String>;
 
     /// The epoch and timestamp, in milliseconds, of `checkpoint`, if this node holds its summary.
     fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)>;
@@ -302,31 +303,42 @@ impl Admission {
     }
 
     /// Stamps an answer to a request of `group` with `response_height`'s checkpoint and its
-    /// epoch and timestamps. An answer whose stamp cannot be read goes out without one, which
-    /// claims nothing.
+    /// epoch and timestamps: the checkpoint the answer was served at, or, for an answer that read
+    /// live state, the execution watermark read now, after the answer. An answer that read live
+    /// state on a node where no checkpoint bounds it, or whose watermark cannot be read, goes
+    /// out without a stamp, which claims nothing.
     fn stamp(&self, group: MethodGroup, response_height: &ResponseHeight, headers: &mut HeaderMap) {
         use sui_rpc::headers::{
             X_SUI_CHECKPOINT_HEIGHT, X_SUI_EPOCH, X_SUI_TIMESTAMP, X_SUI_TIMESTAMP_MS,
         };
 
-        let stamp = match response_height.resolve(|| self.store.execution_watermark()) {
-            Ok(stamp) => stamp,
-            Err(e) => {
-                tracing::warn!("failed to read the execution watermark to stamp an answer: {e}");
-                return;
+        let stamp = match response_height.checkpoint() {
+            Some(checkpoint) => checkpoint,
+            None => {
+                let watermark = match self.store.execution_watermark() {
+                    Ok(Some(watermark)) => watermark.max(response_height.served()),
+                    Ok(None) => return,
+                    Err(e) => {
+                        tracing::warn!(
+                            "failed to read the execution watermark to stamp an answer: {e}"
+                        );
+                        return;
+                    }
+                };
+                if let Some(metrics) = &self.metrics
+                    && let GroupHeight::Ready(history) =
+                        *self.heights.get(MethodGroup::History).borrow()
+                {
+                    metrics
+                        .execution_watermark_lead_checkpoints
+                        .with_label_values(&[group.as_str()])
+                        .observe(watermark.saturating_sub(history) as f64);
+                }
+                watermark
             }
         };
-        if stamp.execution_watermark
-            && let Some(metrics) = &self.metrics
-            && let GroupHeight::Ready(history) = *self.heights.get(MethodGroup::History).borrow()
-        {
-            metrics
-                .execution_watermark_lead_checkpoints
-                .with_label_values(&[group.as_str()])
-                .observe(stamp.checkpoint.saturating_sub(history) as f64);
-        }
-        headers.insert(X_SUI_CHECKPOINT_HEIGHT, stamp.checkpoint.into());
-        if let Some((epoch, timestamp_ms)) = self.store.epoch_and_timestamp_ms(stamp.checkpoint) {
+        headers.insert(X_SUI_CHECKPOINT_HEIGHT, stamp.into());
+        if let Some((epoch, timestamp_ms)) = self.store.epoch_and_timestamp_ms(stamp) {
             headers.insert(X_SUI_EPOCH, epoch.into());
             headers.insert(X_SUI_TIMESTAMP_MS, timestamp_ms.into());
             if let Ok(timestamp) = crate::proto::timestamp_ms_to_proto(timestamp_ms)
@@ -481,20 +493,23 @@ const LEAD_BUCKETS: &[f64] = &[
 ];
 
 /// A store whose execution watermark and group heights a test sets. Checkpoint N is in epoch
-/// N / 10, at N * 1000 ms.
+/// N / 10, at N * 1000 ms. With `live_state_unbounded` set, no checkpoint bounds live state.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestStore {
     pub execution_watermark: std::sync::atomic::AtomicU64,
+    pub live_state_unbounded: std::sync::atomic::AtomicBool,
     pub group_height_now: std::sync::Mutex<Option<GroupHeight>>,
 }
 
 #[cfg(test)]
 impl MonotonicReadStore for TestStore {
-    fn execution_watermark(&self) -> Result<u64, String> {
-        Ok(self
-            .execution_watermark
-            .load(std::sync::atomic::Ordering::SeqCst))
+    fn execution_watermark(&self) -> Result<Option<u64>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        Ok(
+            (!self.live_state_unbounded.load(SeqCst))
+                .then(|| self.execution_watermark.load(SeqCst)),
+        )
     }
 
     fn epoch_and_timestamp_ms(&self, checkpoint: u64) -> Option<(u64, u64)> {
@@ -554,7 +569,7 @@ mod tests {
         has_rpc_indexes: bool,
         path: &str,
         headers: &[(&str, &str)],
-        handler: Handler,
+        handler: impl Fn(&AdmittedFloor) -> tonic::Code + Copy + Send + 'static,
     ) -> http::Response<()> {
         let layer = MonotonicReadLayer::new(heights.into(), store, has_rpc_indexes, WAIT, 1, None);
         // The service echoes what the layer admitted the request at.
@@ -825,6 +840,17 @@ mod tests {
         assert_eq!(response.headers().get(X_SUI_EPOCH).unwrap(), "0");
         assert_eq!(response.headers().get(X_SUI_TIMESTAMP_MS).unwrap(), "9000");
 
+        // Live state that no checkpoint bounds is answered without a stamp.
+        store.live_state_unbounded.store(true, Ordering::SeqCst);
+        let response = respond(GET_CHECKPOINT, |admitted| {
+            admitted.response.read_live_state();
+            tonic::Code::Ok
+        })
+        .await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_none());
+        assert_eq!(stamp(&response), None);
+        store.live_state_unbounded.store(false, Ordering::SeqCst);
+
         // An expired name is an answer only from `NameService`.
         let response = respond(LOOKUP_NAME, |_| tonic::Code::ResourceExhausted).await;
         assert_eq!(stamp(&response), Some(4));
@@ -844,12 +870,7 @@ mod tests {
                 true,
                 GET_CHECKPOINT,
                 &[(X_SUI_MIN_CHECKPOINT, "3")],
-                match code {
-                    tonic::Code::Unavailable => |_| tonic::Code::Unavailable,
-                    tonic::Code::OutOfRange => |_| tonic::Code::OutOfRange,
-                    tonic::Code::InvalidArgument => |_| tonic::Code::InvalidArgument,
-                    _ => |_| tonic::Code::Internal,
-                },
+                move |_| code,
             )
             .await;
             assert_eq!(stamp(&response), None, "{code:?}");

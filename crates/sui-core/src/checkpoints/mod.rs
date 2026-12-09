@@ -460,9 +460,11 @@ impl CheckpointStore {
     }
 
     /// The execution watermark: the highest checkpoint whose transactions may have started
-    /// running on this node, so no live object state or live index row can come from a later
-    /// checkpoint. Read it after reading live state to bound what was read. It is never below
-    /// the highest executed checkpoint.
+    /// running on this node through checkpoint execution, so no live object state or live index
+    /// row written by checkpoint execution can come from a later checkpoint. Read it after
+    /// reading live state to bound what was read. A node that runs consensus also executes
+    /// transactions before any checkpoint holds them, which the watermark does not bound. It is
+    /// never below the highest executed checkpoint.
     pub fn get_execution_watermark(&self) -> CheckpointSequenceNumber {
         self.execution_watermark
             .load(Ordering::SeqCst)

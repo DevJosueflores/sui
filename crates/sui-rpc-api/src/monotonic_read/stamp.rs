@@ -66,56 +66,27 @@ impl ResponseHeight {
 
     /// The checkpoint the answer is stamped with when it reads no live state: the admitted
     /// height, or the highest checkpoint it served data at. `None` once the answer reads live
-    /// state. Display renders pin to it (see [`crate::grpc::v2::render::DisplayReads`]), so call
+    /// state. Display renders pin to it (see [`crate::reader::DisplayReads`]), so call
     /// [`Self::served_at`] and [`Self::read_live_state`] before rendering.
     pub(crate) fn checkpoint(&self) -> Option<u64> {
-        (!self.0.reads_live_state.load(Ordering::SeqCst))
-            .then(|| self.0.served.load(Ordering::SeqCst))
+        (!self.0.reads_live_state.load(Ordering::SeqCst)).then(|| self.served())
     }
 
-    /// The stamp, reading `execution_watermark` if the answer read live state. Call it once the
-    /// answer is complete.
-    pub(crate) fn resolve<E>(
-        &self,
-        execution_watermark: impl FnOnce() -> Result<u64, E>,
-    ) -> Result<Stamp, E> {
-        let served = self.0.served.load(Ordering::SeqCst);
-        if !self.0.reads_live_state.load(Ordering::SeqCst) {
-            return Ok(Stamp {
-                checkpoint: served,
-                execution_watermark: false,
-            });
-        }
-        Ok(Stamp {
-            checkpoint: execution_watermark()?.max(served),
-            execution_watermark: true,
-        })
+    /// The highest checkpoint the answer served data at, at least the admitted height. An answer
+    /// that also reads live state is stamped with the later of this and the execution watermark.
+    pub(crate) fn served(&self) -> u64 {
+        self.0.served.load(Ordering::SeqCst)
     }
-}
-
-/// The resolved stamp of an answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stamp {
-    pub checkpoint: u64,
-    /// Whether `checkpoint` is the execution watermark, read after the answer.
-    pub execution_watermark: bool,
 }
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
     use super::*;
-
-    fn resolve(height: &ResponseHeight, watermark: u64) -> Stamp {
-        height.resolve(|| Ok::<_, Infallible>(watermark)).unwrap()
-    }
 
     #[test]
     fn stamp_is_the_admitted_height_unless_the_answer_reads_more() {
         let height = ResponseHeight::new(10);
         assert_eq!(height.checkpoint(), Some(10));
-        assert_eq!(resolve(&height, 20).checkpoint, 10);
 
         // A checkpoint below the admitted height leaves the stamp at it.
         height.served_at(7);
@@ -124,23 +95,11 @@ mod tests {
         height.served_at(12);
         height.served_at(11);
         assert_eq!(height.checkpoint(), Some(12));
-        assert_eq!(
-            resolve(&height, 20),
-            Stamp {
-                checkpoint: 12,
-                execution_watermark: false
-            }
-        );
 
-        // Live state stamps the watermark, and nothing pins to a checkpoint any more.
+        // Once the answer reads live state, nothing pins to a checkpoint any more, and the
+        // served checkpoint stays a lower bound of the stamp.
         height.read_live_state();
         assert_eq!(height.checkpoint(), None);
-        assert_eq!(
-            resolve(&height, 20),
-            Stamp {
-                checkpoint: 20,
-                execution_watermark: true
-            }
-        );
+        assert_eq!(height.served(), 12);
     }
 }
