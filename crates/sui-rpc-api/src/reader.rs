@@ -974,6 +974,49 @@ pub(crate) mod tests {
         assert!(written_at_or_before(&store, &in_checkpoint_1, 1));
     }
 
+    /// Display reads pinned to a checkpoint use an object's newest version when the transaction
+    /// that wrote it is at or below the checkpoint; otherwise they need the rpc indexes, and a
+    /// node without them reports why it cannot read the object rather than its newest version.
+    /// An object with no version at all does not exist at any checkpoint. Each object is read
+    /// once per response.
+    #[test]
+    fn display_reads_pinned_to_a_checkpoint_never_return_a_newer_version() {
+        let checkpoints = crate::stub_store::StubStore::two_checkpoints();
+        let written_in_1 = *checkpoints[1].transactions[0].effects.transaction_digest();
+        let mut store = crate::stub_store::StubStore::with_checkpoints(checkpoints);
+        // The test builder leaves `previous_transaction` unset; the newest version of the object
+        // checkpoint 1 mutates was written by checkpoint 1's transaction.
+        let newest = store
+            .objects
+            .iter_mut()
+            .max_by_key(|object| object.version())
+            .unwrap();
+        newest.previous_transaction = written_in_1;
+        let mutated_in_1 = newest.clone();
+        let id = mutated_in_1.id();
+        let state = StateReader::new(Arc::new(store));
+
+        let at_1 = DisplayReads::at_checkpoint(1).object(&state, id).unwrap();
+        assert_eq!(at_1.unwrap().version(), mutated_in_1.version());
+
+        let at_0 = DisplayReads::at_checkpoint(0);
+        let error = at_0.object(&state, id).unwrap_err();
+        assert!(error.contains("as of checkpoint 0"), "{error}");
+        // Read again, the same answer.
+        assert_eq!(at_0.object(&state, id).unwrap_err(), error);
+
+        let never_existed = ObjectID::from_single_byte(0xEE);
+        assert_eq!(at_0.object(&state, never_existed).unwrap(), None);
+        assert_eq!(
+            DisplayReads::latest()
+                .object(&state, id)
+                .unwrap()
+                .unwrap()
+                .version(),
+            mutated_in_1.version()
+        );
+    }
+
     #[test]
     fn dedup_checkpoint_timestamps_fetches_sorted_unique_checkpoints_once() {
         let fetch_calls = Cell::new(0);
