@@ -12,11 +12,13 @@ use std::task::Poll;
 use std::time::Duration;
 
 use http::HeaderMap;
+use prometheus::Histogram;
 use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
 use prometheus::IntGauge;
 use prometheus::Registry;
 use prometheus::register_histogram_vec_with_registry;
+use prometheus::register_histogram_with_registry;
 use prometheus::register_int_counter_vec_with_registry;
 use prometheus::register_int_gauge_with_registry;
 use tower::Layer;
@@ -387,6 +389,7 @@ pub struct MonotonicReadMetrics {
     refusal_gap_checkpoints: HistogramVec,
     stale_published_heights: IntCounterVec,
     execution_watermark_lead_checkpoints: HistogramVec,
+    execution_watermark_history_gap_checkpoints: Histogram,
     heights_refreshed_timestamp_ms: IntGauge,
 }
 
@@ -432,9 +435,18 @@ impl MonotonicReadMetrics {
                  the stamp waits that long on its next History read on the same replica, or is \
                  refused when it exceeds the maximum lag.",
                 &["group"],
-                vec![
-                    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 50.0, 100.0
-                ],
+                LEAD_BUCKETS.to_vec(),
+                registry,
+            )
+            .unwrap(),
+            execution_watermark_history_gap_checkpoints: register_histogram_with_registry!(
+                "rpc_monotonic_read_execution_watermark_history_gap_checkpoints",
+                "At each refresh of the published heights, how many checkpoints the execution \
+                 watermark was above the History height, whether or not any answer was stamped \
+                 with it. Answers that read live state are stamped with the watermark, so this is \
+                 how far a floor they raise can run ahead of what History reads can be answered \
+                 at.",
+                LEAD_BUCKETS.to_vec(),
                 registry,
             )
             .unwrap(),
@@ -455,7 +467,18 @@ impl MonotonicReadMetrics {
             .map_or(0, |since_epoch| since_epoch.as_millis() as i64);
         self.heights_refreshed_timestamp_ms.set(now_ms);
     }
+
+    pub(crate) fn observe_execution_watermark_history_gap(&self, gap: u64) {
+        self.execution_watermark_history_gap_checkpoints
+            .observe(gap as f64);
+    }
 }
+
+/// Buckets, in checkpoints, of the histograms of how far the execution watermark leads the
+/// History height.
+const LEAD_BUCKETS: &[f64] = &[
+    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 50.0, 100.0, 1000.0,
+];
 
 /// A store whose execution watermark and group heights a test sets. Checkpoint N is in epoch
 /// N / 10, at N * 1000 ms.

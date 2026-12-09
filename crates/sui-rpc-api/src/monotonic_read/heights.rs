@@ -95,6 +95,9 @@ enum NewestSnapshot {
 struct FullnodeSources {
     /// A: the highest executed checkpoint.
     executed: u64,
+    /// W: the execution watermark, read last. Not a height any group waits on; the refresh
+    /// records how far it leads the History height.
+    execution_watermark: u64,
     /// `None` on a node without the rpc indexes.
     indexes: Option<IndexSources>,
 }
@@ -139,7 +142,12 @@ impl FullnodeSources {
             })
             .transpose()?;
         let executed = reader.get_highest_executed_checkpoint_seq_number()?;
-        Ok(Self { executed, indexes })
+        let execution_watermark = reader.get_execution_watermark()?;
+        Ok(Self {
+            executed,
+            execution_watermark,
+            indexes,
+        })
     }
 
     /// Each group's height, never above A: until the executor writes A, reads of the latest
@@ -311,6 +319,11 @@ fn spawn_heights_task(
                     }
                     if let Some(metrics) = &metrics {
                         metrics.observe_refresh();
+                        if let GroupHeight::Ready(history) = history {
+                            metrics.observe_execution_watermark_history_gap(
+                                sources.execution_watermark.saturating_sub(history),
+                            );
+                        }
                     }
                     refreshed_once = true;
                     last_read_failed = false;
@@ -404,6 +417,7 @@ mod tests {
     ) -> FullnodeSources {
         FullnodeSources {
             executed,
+            execution_watermark: executed,
             indexes: Some(IndexSources {
                 live_indexed,
                 indexed,
@@ -499,6 +513,7 @@ mod tests {
     fn node_without_indexes_waits_on_the_executed_height() {
         let heights = FullnodeSources {
             executed: 7,
+            execution_watermark: 7,
             indexes: None,
         }
         .group_heights();
