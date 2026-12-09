@@ -337,6 +337,7 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
         let listing_stamp = stamp(response.metadata()).expect("a listing is stamped");
         let mut stream = response.into_inner();
         let mut end_reason = None;
+        let mut highest_listed = None;
         while let Some(frame) = stream.message().await.unwrap() {
             if let Some(transaction) = frame.transaction {
                 let listed_at = transaction.checkpoint.unwrap();
@@ -344,12 +345,16 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
                     listed_at <= listing_stamp,
                     "listed at {listed_at}, stamped {listing_stamp}"
                 );
+                highest_listed = highest_listed.max(Some(listed_at));
             }
             if let Some(end) = frame.end {
                 end_reason = Some(end.reason());
             }
         }
         assert_eq!(end_reason, Some(QueryEndReason::LedgerTip));
+        // Every checkpoint holds at least its consensus commit prologue, so a listing that
+        // covers every checkpoint up to its stamp lists a transaction of the stamped checkpoint.
+        assert_eq!(highest_listed, Some(listing_stamp));
     }
 
     let status = client
