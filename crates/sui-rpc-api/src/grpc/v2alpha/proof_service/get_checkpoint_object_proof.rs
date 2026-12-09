@@ -22,13 +22,17 @@ use crate::RpcError;
 use crate::RpcService;
 use crate::ledger_history::query_options::above_latest_available;
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::index_empty;
 use crate::reader::indexes_disabled;
 
-#[tracing::instrument(skip(service))]
+/// For a request the wait layer admitted, a `checkpoint` above the height it was admitted at is
+/// refused, so the answer keeps the admitted stamp.
+#[tracing::instrument(skip(service, admitted))]
 pub(super) fn get_checkpoint_object_proof(
     service: &RpcService,
     request: GetCheckpointObjectProofRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<GetCheckpointObjectProofResponse, RpcError> {
     let object_id = parse_object_id(&request)?;
     let checkpoint_seq = request.checkpoint.ok_or_else(|| {
@@ -37,7 +41,10 @@ pub(super) fn get_checkpoint_object_proof(
             "missing checkpoint".to_string(),
         )
     })?;
-    check_checkpoint_indexed(service, checkpoint_seq)?;
+    check_checkpoint_indexed(service, checkpoint_seq, admitted.as_ref())?;
+    if let Some(admitted) = &admitted {
+        admitted.response.served_at(checkpoint_seq);
+    }
 
     let response = prove_object_at_checkpoint(service, object_id, checkpoint_seq);
 
@@ -95,10 +102,15 @@ fn parse_object_id(request: &GetCheckpointObjectProofRequest) -> Result<ObjectID
     })
 }
 
-/// `OutOfRange` (`ABOVE_LATEST_AVAILABLE`) if the rpc index has not covered `checkpoint_seq` yet.
-/// The index only grows, so this holds for reads made after it. `Unimplemented` if the rpc
-/// indexes are disabled, and `Unavailable` if they have not covered any checkpoint yet.
-fn check_checkpoint_indexed(service: &RpcService, checkpoint_seq: u64) -> Result<(), RpcError> {
+/// `OutOfRange` (`ABOVE_LATEST_AVAILABLE`) if the rpc index has not covered `checkpoint_seq` yet,
+/// or if it is above the height the wait layer admitted the request at. The index only grows, so
+/// this holds for reads made after it. `Unimplemented` if the rpc indexes are disabled, and
+/// `Unavailable` if they have not covered any checkpoint yet.
+fn check_checkpoint_indexed(
+    service: &RpcService,
+    checkpoint_seq: u64,
+    admitted: Option<&AdmittedFloor>,
+) -> Result<(), RpcError> {
     let indexes = service
         .reader
         .inner()
@@ -108,6 +120,10 @@ fn check_checkpoint_indexed(service: &RpcService, checkpoint_seq: u64) -> Result
         .get_highest_indexed_checkpoint_seq_number()
         .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
         .ok_or_else(index_empty)?;
+    let highest_indexed = match admitted {
+        Some(admitted) => highest_indexed.min(admitted.response.admitted()),
+        None => highest_indexed,
+    };
     if checkpoint_seq > highest_indexed {
         return Err(above_latest_available(
             "checkpoint",
@@ -274,4 +290,48 @@ fn sdk_object_refs(refs: &[ObjectRef]) -> Vec<SdkObjectReference> {
             SdkObjectReference::new((*id).into(), version.value(), (*digest).into())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sui_consistent_store::{ChainId, Db, DbOptions, FrameworkSchema, PipelineTaskKey};
+    use sui_rpc_store::{RpcStoreReader, RpcStoreSchema};
+
+    use super::*;
+    use crate::ledger_history::query_options::{admitted_at, assert_above_latest_available_error};
+    use crate::reader::tests::commit_every_pipeline;
+
+    /// On a node whose indexes have committed checkpoint 10, a proof at checkpoint 7 for a
+    /// request admitted at height 3 is refused as above the latest available checkpoint. The same
+    /// request without the header goes on to read checkpoint 7, which this store does not hold.
+    #[test]
+    fn admitted_proof_above_admitted_height_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, schema) = Db::open::<RpcStoreSchema>(dir.path(), DbOptions::default()).unwrap();
+        // `RpcService::new` reads the chain id.
+        let mut batch = db.batch();
+        batch
+            .put(
+                &FrameworkSchema::new(db.clone()).chain_ids,
+                &PipelineTaskKey::new("test"),
+                &ChainId([1; 32]),
+            )
+            .unwrap();
+        batch.commit().unwrap();
+        commit_every_pipeline(&db, 10);
+        let service = RpcService::new(Arc::new(RpcStoreReader::new(db, Arc::new(schema))));
+        let mut request = GetCheckpointObjectProofRequest::default();
+        request.object_id = Some(ObjectID::from_single_byte(7).to_string());
+        request.checkpoint = Some(7);
+
+        let error = get_checkpoint_object_proof(&service, request.clone(), Some(admitted_at(3)))
+            .unwrap_err();
+        assert_above_latest_available_error(error, "checkpoint", 7, 4);
+
+        let status =
+            tonic::Status::from(get_checkpoint_object_proof(&service, request, None).unwrap_err());
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    }
 }

@@ -7,6 +7,8 @@ use crate::{
         conversions::{convert_error, convert_module},
         load_package, load_package_by_id, load_package_by_id_and_version, parse_package_id,
     },
+    ledger_history::query_options::request_upper_bound,
+    monotonic_read::AdmittedFloor,
     reader::{NotReadyCause, index_empty, indexes_disabled, not_ready},
 };
 use sui_rpc::proto::google::rpc::bad_request::FieldViolation;
@@ -16,8 +18,17 @@ use sui_types::base_types::ObjectID;
 use sui_types::move_package::MovePackage;
 use sui_types::object::OBJECT_START_VERSION;
 
-#[tracing::instrument(skip(service))]
-pub fn get_package(service: &RpcService, request: GetPackageRequest) -> Result<GetPackageResponse> {
+/// For a request the wait layer admitted: a package loaded by ID alone is its latest version, and
+/// a `version` is resolved through the lineage's latest version and can be one published after
+/// the admitted height, so both read live state and the answer is stamped with the execution
+/// watermark. An `at_checkpoint` above the admitted height is refused, so that answer keeps the
+/// admitted stamp.
+#[tracing::instrument(skip(service, admitted))]
+pub fn get_package(
+    service: &RpcService,
+    request: GetPackageRequest,
+    admitted: Option<AdmittedFloor>,
+) -> Result<GetPackageResponse> {
     let package_id_str = request.package_id.as_ref().ok_or_else(|| {
         FieldViolation::new("package_id")
             .with_description("missing package_id")
@@ -26,12 +37,20 @@ pub fn get_package(service: &RpcService, request: GetPackageRequest) -> Result<G
 
     let package = match request.selector {
         Some(Selector::Version(version)) => {
+            if let Some(admitted) = &admitted {
+                admitted.response.read_live_state();
+            }
             load_package_at_version(service, package_id_str, version)?
         }
         Some(Selector::AtCheckpoint(at_checkpoint)) => {
-            load_package_at_checkpoint(service, package_id_str, at_checkpoint)?
+            load_package_at_checkpoint(service, package_id_str, at_checkpoint, admitted.as_ref())?
         }
-        None => load_package(service, package_id_str)?,
+        None => {
+            if let Some(admitted) = &admitted {
+                admitted.response.read_live_state();
+            }
+            load_package(service, package_id_str)?
+        }
         _ => {
             return Err(FieldViolation::new("selector")
                 .with_description("unknown selector variant")
@@ -197,18 +216,21 @@ fn check_restore_backfill_done(service: &RpcService) -> Result<()> {
 /// it (see `StateReader::at_checkpoint_upper_bound`), so a successful answer
 /// is exact as of `at_checkpoint`. Both bounds apply to every outcome of the
 /// read, `NotFound` included, so an out-of-range checkpoint is `OutOfRange`
-/// whether or not the package exists, as on kv-rpc.
+/// whether or not the package exists, as on kv-rpc. For a request the wait
+/// layer admitted, the upper bound is at most the height it was admitted at
+/// (see [`request_upper_bound`]).
 fn load_package_at_checkpoint(
     service: &RpcService,
     package_id_str: &str,
     at_checkpoint: u64,
+    admitted: Option<&AdmittedFloor>,
 ) -> Result<MovePackage> {
     let package_id = parse_package_id(package_id_str)?;
 
-    service
-        .reader
-        .at_checkpoint_upper_bound()?
-        .check(at_checkpoint)?;
+    request_upper_bound(&service.reader, admitted)?.check(at_checkpoint)?;
+    if let Some(admitted) = admitted {
+        admitted.response.served_at(at_checkpoint);
+    }
 
     let indexes = service
         .reader
@@ -341,7 +363,7 @@ mod tests {
             let mut request = GetPackageRequest::default();
             request.package_id = Some(package_id.to_string());
             request.selector = Some(Selector::Version(version));
-            get_package(&self.service, request)
+            get_package(&self.service, request, None)
         }
 
         fn assert_served(&self, package_id: ObjectID, version: u64) {
@@ -543,5 +565,76 @@ mod tests {
 
         commit_every_pipeline(&fixture.db, 20);
         fixture.assert_code(v1_id, 3, tonic::Code::NotFound);
+    }
+
+    /// `GetPackage` on a node whose indexes have committed checkpoint 20, for a request admitted
+    /// at height 3. A package loaded by ID alone, or by a `version` resolved through its lineage's
+    /// latest version, reads live state; an `at_checkpoint` above 3 is refused, though the same
+    /// request without the header is served.
+    #[test]
+    fn admitted_get_package_marks_live_reads_and_refuses_checkpoints_above_admitted_height() {
+        use crate::ledger_history::query_options::{
+            admitted_at, assert_above_latest_available_error,
+        };
+
+        let v1_id = ObjectID::from_single_byte(0xA1);
+        let fixture = Fixture::new(&user_package_lineage(&[v1_id]), &[(v1_id, 1, v1_id)]);
+        commit_every_pipeline(&fixture.db, 20);
+        let request = |selector| {
+            let mut request = GetPackageRequest::default();
+            request.package_id = Some(v1_id.to_string());
+            request.selector = selector;
+            request
+        };
+
+        let admitted = admitted_at(3);
+        get_package(&fixture.service, request(None), Some(admitted.clone())).unwrap();
+        assert_eq!(admitted.response.checkpoint(), None);
+
+        let admitted = admitted_at(3);
+        get_package(
+            &fixture.service,
+            request(Some(Selector::Version(1))),
+            Some(admitted.clone()),
+        )
+        .unwrap();
+        assert_eq!(admitted.response.checkpoint(), None);
+
+        let error = get_package(
+            &fixture.service,
+            request(Some(Selector::AtCheckpoint(5))),
+            Some(admitted_at(3)),
+        )
+        .unwrap_err();
+        assert_above_latest_available_error(error, "at_checkpoint", 5, 4);
+        let package = get_package(
+            &fixture.service,
+            request(Some(Selector::AtCheckpoint(5))),
+            None,
+        )
+        .unwrap()
+        .package
+        .unwrap();
+        assert_eq!(package.version, Some(1));
+    }
+
+    /// `GetDatatype` loads its package at its latest version, live state, so a request the wait
+    /// layer admitted is stamped with the execution watermark, whether or not the datatype exists.
+    #[test]
+    fn admitted_get_datatype_reads_live_state() {
+        use super::super::get_datatype::get_datatype;
+        use crate::ledger_history::query_options::admitted_at;
+        use sui_rpc::proto::sui::rpc::v2::GetDatatypeRequest;
+
+        let v1_id = ObjectID::from_single_byte(0xA1);
+        let fixture = Fixture::new(&user_package_lineage(&[v1_id]), &[(v1_id, 1, v1_id)]);
+        let mut request = GetDatatypeRequest::default();
+        request.package_id = Some(v1_id.to_string());
+        request.module_name = Some("missing".to_owned());
+        request.name = Some("Missing".to_owned());
+
+        let admitted = admitted_at(3);
+        let _ = get_datatype(&fixture.service, request, Some(admitted.clone()));
+        assert_eq!(admitted.response.checkpoint(), None);
     }
 }

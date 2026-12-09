@@ -77,6 +77,23 @@ where
     }
 }
 
+/// Runs `work` on a blocking thread, as a chunk runs, for what a stream resolves before it is
+/// returned. Dropping the returned future cancels the token `work` receives.
+pub(crate) async fn resolve_before_stream<T, F>(
+    metrics: Option<ListStreamMetrics>,
+    work: F,
+) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: FnOnce(&CancellationToken) -> Result<T, RpcError> + Send + 'static,
+{
+    let cancel = CancellationToken::new();
+    let _cancel_guard = cancel.clone().drop_guard();
+    spawn_list_chunk(metrics, move |_| work(&cancel))
+        .await
+        .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
+}
+
 /// A spawned chunk worker.
 type ChunkTask<State, Item, Terminal> =
     JoinHandle<Result<ScanChunkDone<State, Item, Terminal>, RpcError>>;

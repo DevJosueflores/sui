@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use crate::Result;
 use crate::RpcError;
@@ -31,7 +32,10 @@ use crate::ledger_history::object_versions::ObjectVersionFrames;
 use crate::ledger_history::object_versions::ObjectVersionItem;
 use crate::ledger_history::object_versions::ObjectVersionsPlan;
 use crate::ledger_history::object_versions::ObjectVersionsQuery;
+use crate::ledger_history::query_options::request_upper_bound;
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::AtCheckpointUpperBound;
+use crate::reader::DisplayReads;
 use crate::reader::StateReader;
 use removals::FoundRemoval;
 use removals::removal_transaction;
@@ -50,12 +54,15 @@ const RESOLUTION: &str = "all";
 /// Serve `ListObjectVersions` from this node's object store, within its retention window. Every
 /// listing is bounded by a checkpoint the rpc indexes have committed: `end_checkpoint - 1`, or the
 /// highest indexed checkpoint when `end_checkpoint` is unset or above it (see
-/// [`ObjectVersionsQuery::checkpoint_window`]). The object's versions at the end of that
-/// checkpoint and of the one before `start_checkpoint`, the request's version range, and its
-/// cursors fold into one inclusive version range (see [`ObjectVersionsQuery::plan`]): the
-/// listing covers the history written in the checkpoint range. Its items, live versions and the
-/// tombstones at which the object was deleted or wrapped, are read in chunks of blocking reads
-/// ([`ChunkedScan`]), so a slow client holds neither an iterator nor a blocking thread.
+/// [`ObjectVersionsQuery::checkpoint_window`]). For a request the wait layer admitted, the highest
+/// indexed checkpoint is at most the height the request was admitted at (see
+/// [`request_upper_bound`]), so the listing holds nothing newer than its stamp. The object's
+/// versions at the end of that checkpoint and of the one before `start_checkpoint`, the request's
+/// version range, and its cursors fold into one inclusive version range (see
+/// [`ObjectVersionsQuery::plan`]): the listing covers the history written in the checkpoint
+/// range. Its items, live versions and the tombstones at which the object was deleted or wrapped,
+/// are read in chunks of blocking reads ([`ChunkedScan`]), so a slow client holds neither an
+/// iterator nor a blocking thread.
 ///
 /// Pruning removes the versions an object replaced, and the tombstones it left, at or before the
 /// end of the pruned floor checkpoint F ([`retention::read_floor`]), keeping its live version at
@@ -112,6 +119,7 @@ const RESOLUTION: &str = "all";
 pub(super) async fn list_object_versions(
     service: RpcService,
     request: ListObjectVersionsRequest,
+    admitted: Option<crate::monotonic_read::AdmittedFloor>,
 ) -> Result<ObjectVersionFrames> {
     let endpoint = service.config.ledger_history().list_object_versions();
     let query = ObjectVersionsQuery::new(
@@ -123,13 +131,18 @@ pub(super) async fn list_object_versions(
         .list_metrics
         .as_ref()
         .map(|metrics| metrics.stream_metrics(METHOD, RESOLUTION));
+    // A request the wait layer admitted lists nothing newer than the height it was admitted at,
+    // and its items share one set of Display reads at that height.
+    let display_reads = admitted
+        .as_ref()
+        .map(|admitted| Arc::new(DisplayReads::at_checkpoint(admitted.response.admitted())));
     // Planning runs on a blocking thread; dropping the request cancels it.
     let planning_cancel = CancellationToken::new();
     let _planning_cancel_guard = planning_cancel.clone().drop_guard();
     let listing = spawn_list_chunk(chunk_metrics.clone(), {
         let service = service.clone();
         let query = query.clone();
-        move |_| Listing::plan(&service.reader, &query, &planning_cancel)
+        move |_| Listing::plan(&service.reader, &query, admitted.as_ref(), &planning_cancel)
     })
     .await
     .map_err(storage_error)??;
@@ -141,6 +154,7 @@ pub(super) async fn list_object_versions(
         service,
         query.clone(),
         listing.initial_state,
+        display_reads,
         endpoint.chunk_max,
         chunk_metrics,
         cut_short_tx,
@@ -178,12 +192,15 @@ struct Listing {
 }
 
 impl Listing {
+    /// Plan the listing `query` describes, bounded by [`request_upper_bound`] for the request
+    /// `admitted` describes.
     fn plan(
         reader: &StateReader,
         query: &ObjectVersionsQuery,
+        admitted: Option<&AdmittedFloor>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let upper_bound = reader.at_checkpoint_upper_bound()?;
+        let upper_bound = request_upper_bound(reader, admitted)?;
         let window = query.checkpoint_window(&upper_bound)?;
         let checkpoint = window.bounding_checkpoint;
         // An empty checkpoint range lists nothing, whatever the floor, so it reads no version at
@@ -503,12 +520,14 @@ impl CutShort {
 }
 
 /// The items of the listing whose first chunk reads `initial_state`, rendered, in listing order,
-/// up to the query's limit. Once they end, `cut_short` receives where pruning cut the listing
-/// short, if it did.
+/// up to the query's limit. Their Display renders read through `display_reads`, which the
+/// listing's items share, or for `None` through reads of the newest versions of each chunk's own.
+/// Once they end, `cut_short` receives where pruning cut the listing short, if it did.
 fn list_items(
     service: RpcService,
     query: ObjectVersionsQuery,
     initial_state: Option<ObjectVersionScanState>,
+    display_reads: Option<Arc<DisplayReads>>,
     chunk_max: usize,
     chunk_metrics: Option<ListStreamMetrics>,
     cut_short: tokio::sync::oneshot::Sender<Option<CutShort>>,
@@ -519,8 +538,15 @@ fn list_items(
             let mut scan = ChunkedScan::new(initial_state, limit, chunk_max, 0, move |state, args| {
                 let service = service.clone();
                 let query = query.clone();
+                let display_reads = display_reads.clone();
                 spawn_list_chunk(chunk_metrics.clone(), move |_| {
-                    next_object_version_chunk(&service, &query, state, args)
+                    next_object_version_chunk(
+                        &service,
+                        &query,
+                        display_reads.as_deref(),
+                        state,
+                        args,
+                    )
                 })
             });
             while let Some(item) = scan.next_item().await? {
@@ -555,13 +581,17 @@ type ObjectVersionChunkDone =
 fn next_object_version_chunk(
     service: &RpcService,
     query: &ObjectVersionsQuery,
+    display_reads: Option<&DisplayReads>,
     state: ObjectVersionScanState,
     args: ChunkArgs,
 ) -> Result<ObjectVersionChunkDone> {
     let reader = &service.reader;
     let limit = args.chunk_item_limit;
     let cancel = &args.cancel;
-    let render_context = RenderContext::empty(reader);
+    let render_context = match display_reads {
+        Some(display_reads) => RenderContext::shared(reader, None, display_reads),
+        None => RenderContext::empty(reader, DisplayReads::latest()),
+    };
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
@@ -753,5 +783,46 @@ mod tests {
         );
         assert_eq!(stored_version_at(version(5), Some(&live)), version(5));
         assert_eq!(stored_version_at(version(5), None), version(5));
+    }
+
+    /// While the indexes have committed checkpoint 10, a listing admitted at height 3 whose
+    /// `end_checkpoint` is 8 is bounded by checkpoint 3 and keeps the admitted stamp: ascending,
+    /// it is planned up to 3, and descending, it is refused while it is planned, before the
+    /// stream exists. Without the header, the listing is bounded by checkpoint 7.
+    #[test]
+    fn admitted_listing_end_checkpoint_is_bounded_by_the_admitted_height() {
+        use sui_rpc::proto::sui::rpc::v2::Ordering;
+        use sui_rpc::proto::sui::rpc::v2::QueryOptions;
+
+        use crate::ledger_history::query_options::admitted_at;
+        use crate::ledger_history::query_options::assert_above_latest_available_error;
+        use crate::reader::tests::{commit_every_pipeline, rpc_store_state_reader};
+
+        let (_dir, db, reader) = rpc_store_state_reader();
+        commit_every_pipeline(&db, 10);
+        let plan = |descending: bool, admitted: Option<&AdmittedFloor>| {
+            let mut request = ListObjectVersionsRequest::default();
+            request.object_id = Some(ObjectID::from_single_byte(7).to_string());
+            request.end_checkpoint = Some(8);
+            if descending {
+                let mut options = QueryOptions::default();
+                options.ordering = Some(Ordering::Descending as i32);
+                request.options = Some(options);
+            }
+            let query = ObjectVersionsQuery::new(&request, 10, 10).unwrap();
+            Listing::plan(&reader, &query, admitted, &CancellationToken::new())
+        };
+
+        let admitted = admitted_at(3);
+        assert_eq!(plan(false, Some(&admitted)).unwrap().bounding_checkpoint, 3);
+        assert_eq!(plan(false, None).unwrap().bounding_checkpoint, 7);
+        assert_above_latest_available_error(
+            plan(true, Some(&admitted)).unwrap_err(),
+            "end_checkpoint",
+            8,
+            4,
+        );
+        assert_eq!(plan(true, None).unwrap().bounding_checkpoint, 7);
+        assert_eq!(admitted.response.checkpoint(), Some(3));
     }
 }

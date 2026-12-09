@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt;
@@ -41,6 +42,7 @@ use crate::ledger_history::watermark::item_watermark;
 use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
+use crate::reader::DisplayReads;
 
 use super::bitmap_scan::LedgerBitmapKind;
 use super::bitmap_scan::PendingBitmapBucket;
@@ -50,8 +52,10 @@ use super::chunked_scan::ChunkArgs;
 use super::chunked_scan::ChunkedScan;
 use super::chunked_scan::ScanChunkDone;
 use super::chunked_scan::cancelled;
+use super::chunked_scan::resolve_before_stream;
 use super::chunked_scan::scan_limit_or_range;
 use super::chunked_scan::spawn_list_chunk;
+use super::ledger_read::admitted_checkpoint_hi_exclusive;
 use super::ledger_read::checkpoint_hi_exclusive;
 use super::ledger_read::checkpoint_to_tx_boundary;
 use super::ledger_read::clamp_to_serving_floor;
@@ -83,6 +87,7 @@ pub(crate) type ListTransactionsStream =
 pub(crate) async fn list_transactions(
     service: RpcService,
     request: ListTransactionsRequest,
+    admitted: Option<crate::monotonic_read::AdmittedFloor>,
 ) -> Result<ListTransactionsStream, RpcError> {
     let started = Instant::now();
     let start_checkpoint = request.start_checkpoint;
@@ -120,11 +125,40 @@ pub(crate) async fn list_transactions(
         .map(|filter| transaction_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
-    let initial_state = TransactionScanState::Init {
-        start_checkpoint,
-        end_checkpoint,
-        positions,
-        filter_query,
+    // A request the wait layer admitted resolves its scan before the stream is returned, against
+    // the height it was admitted at: every refusal precedes the stream, and the listing holds
+    // nothing newer than its stamp. Its items share one set of Display reads at that height. Any
+    // other request resolves its scan in its first chunk, against the live indexed tip.
+    let (initial_state, display_reads) = match admitted {
+        None => (
+            TransactionScanState::Init {
+                start_checkpoint,
+                end_checkpoint,
+                positions,
+                filter_query,
+            },
+            None,
+        ),
+        Some(admitted) => {
+            let display_reads = Arc::new(DisplayReads::at_checkpoint(admitted.response.admitted()));
+            let service = service.clone();
+            let options = options.clone();
+            let state = resolve_before_stream(request_metrics.chunk_metrics(), move |_| {
+                let checkpoint_hi_exclusive =
+                    admitted_checkpoint_hi_exclusive(&service, &admitted)?;
+                resolve_transaction_scan(
+                    &service,
+                    start_checkpoint,
+                    end_checkpoint,
+                    &positions,
+                    filter_query,
+                    checkpoint_hi_exclusive,
+                    &options,
+                )
+            })
+            .await?;
+            (state, Some(display_reads))
+        }
     };
 
     let chunk_metrics = request_metrics.chunk_metrics();
@@ -142,6 +176,7 @@ pub(crate) async fn list_transactions(
                     state,
                     read_mask.clone(),
                     options.clone(),
+                    display_reads.clone(),
                     args.scan_budget,
                     chunk_bucket_scan_budget,
                     args.chunk_item_limit,
@@ -229,6 +264,7 @@ fn spawn_transaction_chunk(
     state: TransactionScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
+    display_reads: Option<Arc<DisplayReads>>,
     scan_budget: usize,
     chunk_scan_budget: usize,
     chunk_item_limit: usize,
@@ -242,6 +278,7 @@ fn spawn_transaction_chunk(
             state,
             read_mask,
             options,
+            display_reads.as_deref(),
             render_contents,
             scan_budget,
             chunk_scan_budget,
@@ -255,12 +292,16 @@ fn spawn_transaction_chunk(
 
 #[derive(Clone)]
 enum TransactionScanState {
+    /// The request's scan, not resolved yet: the first chunk resolves it against the live
+    /// indexed tip.
     Init {
         start_checkpoint: Option<u64>,
         end_checkpoint: Option<u64>,
         positions: CheckpointPositions,
         filter_query: Option<BitmapQuery>,
     },
+    /// A resolved scan with nothing to read, which ends at `range_end`.
+    Ended { range_end: RangeEnd },
     Unfiltered {
         range: Range<u64>,
         entry_checkpoint: u64,
@@ -277,11 +318,60 @@ enum TransactionScanState {
 
 type TransactionChunkDone = ScanChunkDone<TransactionScanState, ListTransactionsResponse>;
 
+/// Resolve the request's scan against `checkpoint_hi_exclusive`, the first checkpoint it may not
+/// list (see [`resolve_tx_range`]): the state its first chunk reads, or
+/// [`TransactionScanState::Ended`] for a scan with nothing to read. Fails as the request is
+/// refused: a descending range or cursor at or above `checkpoint_hi_exclusive` is
+/// `ABOVE_LATEST_AVAILABLE`, and a range below the serving floor is `BELOW_EARLIEST_AVAILABLE`.
+fn resolve_transaction_scan(
+    service: &RpcService,
+    start_checkpoint: Option<u64>,
+    end_checkpoint: Option<u64>,
+    positions: &CheckpointPositions,
+    filter_query: Option<BitmapQuery>,
+    checkpoint_hi_exclusive: u64,
+    options: &QueryOptions,
+) -> Result<TransactionScanState, RpcError> {
+    let checkpoint_range = ResolvedCheckpointRange::from_request(
+        start_checkpoint,
+        end_checkpoint,
+        checkpoint_hi_exclusive,
+        options,
+    )?;
+    let (tx_range, range_end) = resolve_tx_range(
+        service,
+        start_checkpoint,
+        checkpoint_range,
+        positions,
+        options,
+    )?;
+    let entry_checkpoint = tx_range.entry_checkpoint;
+    let range = tx_range.range();
+    if range.is_empty() {
+        return Ok(TransactionScanState::Ended { range_end });
+    }
+    Ok(match filter_query {
+        Some(query) => TransactionScanState::Filtered {
+            query,
+            range: Some(range),
+            entry_checkpoint,
+            pending_bucket: None,
+            range_end,
+        },
+        None => TransactionScanState::Unfiltered {
+            range,
+            entry_checkpoint,
+            range_end,
+        },
+    })
+}
+
 fn next_transaction_chunk(
     service: RpcService,
     mut state: TransactionScanState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
+    display_reads: Option<&DisplayReads>,
     render_contents: bool,
     scan_budget: usize,
     chunk_scan_budget: usize,
@@ -303,45 +393,25 @@ fn next_transaction_chunk(
                 positions,
                 filter_query,
             } => {
-                let checkpoint_range = ResolvedCheckpointRange::from_request(
+                state = resolve_transaction_scan(
+                    &service,
                     start_checkpoint,
                     end_checkpoint,
+                    &positions,
+                    filter_query,
                     checkpoint_hi_exclusive(&service)?,
                     &options,
                 )?;
-                let (tx_range, range_end) = resolve_tx_range(
-                    &service,
-                    start_checkpoint,
-                    checkpoint_range,
-                    &positions,
-                    &options,
-                )?;
-                let entry_checkpoint = tx_range.entry_checkpoint;
-                let range = tx_range.range();
-                if range.is_empty() {
-                    return Ok(TransactionChunkDone {
-                        items: Vec::new(),
-                        produced: 0,
-                        next_state: None,
-                        terminal: range_end.terminal(),
-                        remaining_scan_budget,
-                    });
-                }
-                state = match filter_query {
-                    Some(query) => TransactionScanState::Filtered {
-                        query,
-                        range: Some(range),
-                        entry_checkpoint,
-                        pending_bucket: None,
-                        range_end,
-                    },
-                    None => TransactionScanState::Unfiltered {
-                        range,
-                        entry_checkpoint,
-                        range_end,
-                    },
-                };
                 continue;
+            }
+            TransactionScanState::Ended { range_end } => {
+                return Ok(TransactionChunkDone {
+                    items: Vec::new(),
+                    produced: 0,
+                    next_state: None,
+                    terminal: range_end.terminal(),
+                    remaining_scan_budget,
+                });
             }
             TransactionScanState::Unfiltered {
                 range,
@@ -443,6 +513,7 @@ fn next_transaction_chunk(
         rows,
         &read_mask,
         &options,
+        display_reads,
         entry_checkpoint,
         render_contents,
         cancel,
@@ -507,11 +578,14 @@ fn transaction_frontier_watermark(
     )
 }
 
+/// Render `rows`. Their Display renders read through `display_reads`, which the stream's items
+/// share, or for `None` through reads of the newest versions of each item's own.
 fn render_transaction_rows(
     service: &RpcService,
     rows: Vec<LedgerTxSeqDigest>,
     read_mask: &FieldMaskTree,
     options: &QueryOptions,
+    display_reads: Option<&DisplayReads>,
     entry_checkpoint: u64,
     render_contents: bool,
     cancel: &CancellationToken,
@@ -574,7 +648,10 @@ fn render_transaction_rows(
             let (transaction_read, object_set) = transaction_reads_and_objects
                 .next()
                 .expect("transaction reads and object sets match tx_seq rows");
-            let render_context = RenderContext::empty(&service.reader);
+            let render_context = match display_reads {
+                Some(display_reads) => RenderContext::shared(&service.reader, None, display_reads),
+                None => RenderContext::empty(&service.reader, DisplayReads::latest()),
+            };
             let transaction = render_executed_transaction(
                 service,
                 transaction_read,
@@ -948,5 +1025,60 @@ mod tests {
     #[tokio::test]
     async fn response_driver_ends_with_cancelled_status_after_successful_frame() {
         assert_error_terminates_response_driver(tonic::Code::Cancelled, "request cancelled").await;
+    }
+
+    /// While the indexes have committed checkpoint 10, a listing admitted at height 3 that starts
+    /// at checkpoint 4 ends at once with `LEDGER_TIP` and keeps the admitted stamp, and a
+    /// descending one from checkpoint 5 is refused before the stream exists. Without the header,
+    /// the descending listing is served.
+    #[tokio::test]
+    async fn admitted_listing_ends_at_the_admitted_height() {
+        use futures::TryStreamExt;
+
+        use super::super::ledger_read::{indexed_checkpoints, test_query_options};
+        use crate::ledger_history::query_options::{
+            admitted_at, assert_above_latest_available_error,
+        };
+
+        let (_dir, service) = indexed_checkpoints(10);
+        let request = |start_checkpoint, ascending| {
+            let mut request = ListTransactionsRequest::default();
+            request.start_checkpoint = Some(start_checkpoint);
+            request.options = Some(test_query_options(ascending));
+            request
+        };
+        let end = |frames: &[ListTransactionsResponse]| {
+            assert!(frames.iter().all(|frame| frame.transaction.is_none()));
+            frames
+                .last()
+                .and_then(|frame| frame.end.as_ref())
+                .map(|end| end.reason())
+        };
+
+        let admitted = admitted_at(3);
+        let frames: Vec<_> =
+            list_transactions(service.clone(), request(4, true), Some(admitted.clone()))
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+        assert_eq!(end(&frames), Some(QueryEndReason::LedgerTip));
+        assert_eq!(admitted.response.checkpoint(), Some(3));
+
+        let refused =
+            list_transactions(service.clone(), request(5, false), Some(admitted_at(3))).await;
+        let Err(error) = refused else {
+            panic!("a descending listing from above the admitted height opened a stream");
+        };
+        assert_above_latest_available_error(error, "start_checkpoint", 5, 4);
+
+        let frames: Vec<_> = list_transactions(service, request(5, false), None)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(end(&frames), Some(QueryEndReason::CheckpointBound));
     }
 }

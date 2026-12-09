@@ -16,8 +16,11 @@ use crate::ledger_history::cursor::CursorToken;
 use crate::ledger_history::cursor::LedgerPoint;
 use crate::ledger_history::cursor::Position;
 use crate::ledger_history::watermark::RangeEnd;
+use crate::monotonic_read::AdmittedFloor;
 use crate::proto::google::rpc::ErrorInfo;
 use crate::proto::google::rpc::bad_request::FieldViolation;
+use crate::reader::AtCheckpointUpperBound;
+use crate::reader::StateReader;
 
 const ORDERING_ASCENDING: i32 = ProtoOrdering::Ascending as i32;
 const ORDERING_DESCENDING: i32 = ProtoOrdering::Descending as i32;
@@ -303,6 +306,25 @@ pub(crate) fn above_latest_available_info(
             ),
         ],
     )
+}
+
+/// The upper bound of a request's checkpoint-pinned reads and listings (see
+/// [`StateReader::at_checkpoint_upper_bound`]). For a request the wait layer admitted, it is at
+/// most the height the request was admitted at, the checkpoint its answer is stamped with, so the
+/// answer holds nothing newer than that stamp.
+pub(crate) fn request_upper_bound(
+    reader: &StateReader,
+    admitted: Option<&AdmittedFloor>,
+) -> Result<AtCheckpointUpperBound, RpcError> {
+    let upper_bound = reader.at_checkpoint_upper_bound()?;
+    Ok(match admitted {
+        Some(admitted) => AtCheckpointUpperBound::new(
+            upper_bound
+                .highest_indexed()
+                .min(admitted.response.admitted()),
+        ),
+        None => upper_bound,
+    })
 }
 
 /// An [`ErrorInfo`] in the [`ErrorReason::DOMAIN`] domain with `reason` and `metadata`.
@@ -1447,6 +1469,16 @@ pub(crate) fn assert_above_latest_available_error(
             ),
         ],
     );
+}
+
+/// What the wait layer admits a History request at when the History height is `height`.
+#[cfg(test)]
+pub(crate) fn admitted_at(height: u64) -> AdmittedFloor {
+    AdmittedFloor {
+        floor: height,
+        history: crate::monotonic_read::GroupHeight::Ready(height),
+        response: crate::monotonic_read::ResponseHeight::new(height),
+    }
 }
 
 #[cfg(test)]

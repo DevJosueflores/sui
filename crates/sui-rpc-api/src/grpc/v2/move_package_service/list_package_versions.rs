@@ -5,8 +5,10 @@ use std::ops::{Bound, Range};
 
 use super::{load_package_by_id, parse_package_id};
 use crate::ledger_history::query_options::{
-    ScanBounds, above_latest_available, below_serving_floor, validate_checkpoint_bounds,
+    ScanBounds, above_latest_available, below_serving_floor, request_upper_bound,
+    validate_checkpoint_bounds,
 };
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::{AtCheckpointLowerBound, indexes_disabled};
 use crate::{AtCheckpointUpperBound, ErrorReason, Result, RpcError, RpcService};
 use bytes::Bytes;
@@ -903,17 +905,28 @@ impl AllPackageVersionsQuery {
 /// listing ends with, an answer or an error such as `NotFound` for a package whose history is
 /// pruned, except `INVALID_ARGUMENT`, and except a cursor past the tip in a request with an
 /// `after` cursor, as `ListTransactions` keeps it.
-#[tracing::instrument(skip(service))]
+///
+/// For a request the wait layer admitted, the highest indexed checkpoint is at most the height
+/// it was admitted at (see [`request_upper_bound`]), so the listing holds nothing newer than its
+/// stamp. A legacy page-token listing loads its package from the live object set, which is live
+/// state, so its answer is stamped with the execution watermark.
+#[tracing::instrument(skip(service, admitted))]
 pub fn list_package_versions(
     service: &RpcService,
     request: ListPackageVersionsRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<ListPackageVersionsResponse> {
     validate_request(&request)?;
     let Some(package_id_str) = request.package_id.as_deref() else {
-        return list_all_package_versions(service, &request);
+        return list_all_package_versions(service, &request, admitted.as_ref());
     };
 
     let package_id = parse_package_id(package_id_str)?;
+    if let Some(admitted) = &admitted
+        && pages_by_token(&request)
+    {
+        admitted.response.read_live_state();
+    }
 
     // While a restore is still backfilling history, a lineage upgraded inside the backfill window,
     // such as a system package's, lacks the versions published in the part of the window the
@@ -922,7 +935,7 @@ pub fn list_package_versions(
     // its range. Every listing waits for the backfill, with or without a checkpoint range:
     // `at_checkpoint_upper_bound` is `Unavailable` until it finishes. The bound only grows, so
     // reading it before the rows keeps it valid for them.
-    let upper_bound = service.reader.at_checkpoint_upper_bound()?;
+    let upper_bound = request_upper_bound(&service.reader, admitted.as_ref())?;
     let highest_indexed = upper_bound.highest_indexed();
 
     // A page token or cursor naming another lineage than the package's is refused before the
@@ -1303,6 +1316,7 @@ fn cursor_paging_field(request: &ListPackageVersionsRequest) -> Option<&'static 
 fn list_all_package_versions(
     service: &RpcService,
     request: &ListPackageVersionsRequest,
+    admitted: Option<&AdmittedFloor>,
 ) -> Result<ListPackageVersionsResponse> {
     let inner = service.reader.inner();
     let indexes = inner.indexes().ok_or_else(indexes_disabled)?;
@@ -1329,7 +1343,7 @@ fn list_all_package_versions(
     let query = AllPackageVersionsQuery::new(
         request,
         lowest_available,
-        service.reader.at_checkpoint_upper_bound()?,
+        request_upper_bound(&service.reader, admitted)?,
     )?;
     if query.reads_nothing() {
         return Ok(query.response(vec![]));
@@ -2459,7 +2473,7 @@ mod store_tests {
             request: ListPackageVersionsRequest,
         ) -> Result<ListPackageVersionsResponse> {
             let service = RpcService::new(Arc::new(reader));
-            list_package_versions(&service, request)
+            list_package_versions(&service, request, None)
         }
 
         fn respond(
@@ -4182,7 +4196,7 @@ mod store_tests {
     /// The publish checkpoints `request` lists.
     fn publish_checkpoints(store: &Store, request: ListPackageVersionsRequest) -> Result<Vec<u64>> {
         let service = RpcService::new(Arc::new(store.reader()));
-        Ok(list_package_versions(&service, request)?
+        Ok(list_package_versions(&service, request, None)?
             .versions
             .iter()
             .map(|version| version.checkpoint.unwrap())

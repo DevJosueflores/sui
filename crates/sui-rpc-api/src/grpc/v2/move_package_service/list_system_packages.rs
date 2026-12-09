@@ -1,6 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::ledger_history::query_options::request_upper_bound;
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::indexes_disabled;
 use crate::{Result, RpcError, RpcService};
 use sui_rpc::proto::sui::rpc::v2::{
@@ -18,21 +20,27 @@ use sui_types::{SYSTEM_PACKAGE_ADDRESSES, base_types::ObjectID, storage::RpcInde
 /// checkpoint-pinned read bounds, the upper bound before the reads and the lower bound after
 /// them (see `StateReader::at_checkpoint_upper_bound`), so a checkpoint outside the indexed range
 /// fails the whole request. Either way, a node without rpc indexes refuses, as does one whose
-/// indexes are empty or still backfilling history after a restore.
+/// indexes are empty or still backfilling history after a restore. For a request the wait layer
+/// admitted, the upper bound, and so the default checkpoint, is at most the height it was
+/// admitted at (see [`request_upper_bound`]).
 ///
 /// The candidates are the system package ids compiled into this binary. A fullnode cannot execute
 /// past a protocol upgrade it does not know, so every system package in the data it serves is in
 /// its compiled list. Only the rpc indexes are read, never object contents.
-#[tracing::instrument(skip(service))]
+#[tracing::instrument(skip(service, admitted))]
 pub fn list_system_packages(
     service: &RpcService,
     request: ListSystemPackagesRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<ListSystemPackagesResponse> {
-    let upper_bound = service.reader.at_checkpoint_upper_bound()?;
+    let upper_bound = request_upper_bound(&service.reader, admitted.as_ref())?;
     let at_checkpoint = request
         .at_checkpoint
         .unwrap_or_else(|| upper_bound.highest_indexed());
     upper_bound.check(at_checkpoint)?;
+    if let Some(admitted) = &admitted {
+        admitted.response.served_at(at_checkpoint);
+    }
 
     let indexes = service
         .reader
@@ -210,7 +218,8 @@ mod tests {
                 ListSystemPackagesRequest::default,
                 ListSystemPackagesRequest::new,
             );
-            list_system_packages(&self.service, request).map(|response| response.system_packages)
+            list_system_packages(&self.service, request, None)
+                .map(|response| response.system_packages)
         }
     }
 
@@ -255,6 +264,54 @@ mod tests {
         assert_eq!(fixture.list(None).unwrap(), upgraded);
         assert_eq!(fixture.list(Some(21)).unwrap(), upgraded);
         assert_eq!(fixture.list(Some(20)).unwrap(), genesis);
+    }
+
+    /// For a request admitted at height 5 while the indexes have committed checkpoint 20, the
+    /// default checkpoint is 5, so a framework upgrade at checkpoint 10 is not listed, and an
+    /// `at_checkpoint` above 5 is refused. The answer keeps the admitted stamp.
+    #[test]
+    fn admitted_request_is_bounded_by_the_admitted_height() {
+        use crate::ledger_history::query_options::{
+            admitted_at, assert_above_latest_available_error,
+        };
+
+        let fixture = Fixture::new();
+        fixture.store_package(SUI_SYSTEM_PACKAGE_ID, 2);
+        fixture.index_package(SUI_SYSTEM_PACKAGE_ID, 2, 10);
+        commit_every_pipeline(&fixture.db, 20);
+        let list = |at_checkpoint: Option<u64>, admitted| {
+            let request = at_checkpoint.map_or_else(
+                ListSystemPackagesRequest::default,
+                ListSystemPackagesRequest::new,
+            );
+            list_system_packages(&fixture.service, request, admitted)
+                .map(|response| response.system_packages)
+        };
+
+        let admitted = admitted_at(5);
+        assert_eq!(
+            list(None, Some(admitted.clone())).unwrap(),
+            vec![
+                system_package_version(MOVE_STDLIB_PACKAGE_ID, 1, 0),
+                system_package_version(SUI_FRAMEWORK_PACKAGE_ID, 1, 0),
+                system_package_version(SUI_SYSTEM_PACKAGE_ID, 1, 0),
+            ]
+        );
+        assert_eq!(admitted.response.checkpoint(), Some(5));
+        assert_above_latest_available_error(
+            list(Some(10), Some(admitted_at(5))).unwrap_err(),
+            "at_checkpoint",
+            10,
+            6,
+        );
+        assert_eq!(
+            list(None, None).unwrap(),
+            vec![
+                system_package_version(MOVE_STDLIB_PACKAGE_ID, 1, 0),
+                system_package_version(SUI_FRAMEWORK_PACKAGE_ID, 1, 0),
+                system_package_version(SUI_SYSTEM_PACKAGE_ID, 2, 10),
+            ]
+        );
     }
 
     /// Before the indexes commit a checkpoint, a request without `at_checkpoint` is refused as

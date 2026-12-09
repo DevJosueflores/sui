@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::monotonic_read::admitted_floor;
 use crate::{ErrorReason, Result, RpcError, RpcService};
 use sui_rpc::proto::google::rpc::bad_request::FieldViolation;
 use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageService;
@@ -26,13 +27,16 @@ pub use list_package_versions::{
     pages_by_token, unknown_package_response, validate_request,
 };
 
+/// Every handler takes what the wait layer admitted its request at, `None` for a request that
+/// did not opt in to monotonic reads or a server without the wait layer.
 #[tonic::async_trait]
 impl MovePackageService for RpcService {
     async fn get_package(
         &self,
         request: tonic::Request<GetPackageRequest>,
     ) -> Result<tonic::Response<GetPackageResponse>, tonic::Status> {
-        get_package::get_package(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_package::get_package(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -41,7 +45,8 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<GetDatatypeRequest>,
     ) -> Result<tonic::Response<GetDatatypeResponse>, tonic::Status> {
-        get_datatype::get_datatype(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_datatype::get_datatype(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -50,7 +55,8 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<GetFunctionRequest>,
     ) -> Result<tonic::Response<GetFunctionResponse>, tonic::Status> {
-        get_function::get_function(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        get_function::get_function(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -60,8 +66,9 @@ impl MovePackageService for RpcService {
         request: tonic::Request<ListPackageVersionsRequest>,
     ) -> Result<tonic::Response<ListPackageVersionsResponse>, tonic::Status> {
         let service = self.clone();
+        let admitted = admitted_floor(&request);
         tokio::task::spawn_blocking(move || {
-            list_package_versions::list_package_versions(&service, request.into_inner())
+            list_package_versions::list_package_versions(&service, request.into_inner(), admitted)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("list_package_versions task failed: {e}")))?
@@ -73,7 +80,8 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<ListSystemPackagesRequest>,
     ) -> Result<tonic::Response<ListSystemPackagesResponse>, tonic::Status> {
-        list_system_packages::list_system_packages(self, request.into_inner())
+        let admitted = admitted_floor(&request);
+        list_system_packages::list_system_packages(self, request.into_inner(), admitted)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }

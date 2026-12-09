@@ -12,6 +12,7 @@ use crate::RpcService;
 use crate::ledger_history::cursor::LedgerPoint;
 use crate::ledger_history::query_options::below_serving_floor;
 use crate::ledger_history::row_placement::RowPlacement;
+use crate::monotonic_read::AdmittedFloor;
 use crate::reader::index_empty;
 use crate::reader::indexes_disabled;
 
@@ -32,6 +33,16 @@ pub(super) fn checkpoint_hi_exclusive(service: &RpcService) -> Result<u64, RpcEr
     checkpoint
         .checked_add(1)
         .ok_or_else(|| RpcError::new(tonic::Code::Internal, "checkpoint bound overflow"))
+}
+
+/// [`checkpoint_hi_exclusive`] for a request the wait layer admitted: at most the checkpoint after
+/// the height the request was admitted at, the checkpoint its answer is stamped with, so the
+/// listing holds nothing newer than that stamp.
+pub(super) fn admitted_checkpoint_hi_exclusive(
+    service: &RpcService,
+    admitted: &AdmittedFloor,
+) -> Result<u64, RpcError> {
+    Ok(checkpoint_hi_exclusive(service)?.min(admitted.response.admitted().saturating_add(1)))
 }
 
 pub(super) fn checkpoint_to_tx_boundary(
@@ -445,6 +456,62 @@ pub(super) fn remaining_range_after(
         range.start..position
     };
     (!remaining.is_empty()).then_some(remaining)
+}
+
+/// An `RpcService` over an rpc-store holding the summaries of checkpoints `0..=tip`, none with a
+/// transaction, whose indexes have all committed `tip`.
+#[cfg(test)]
+pub(super) fn indexed_checkpoints(tip: u64) -> (tempfile::TempDir, RpcService) {
+    use std::sync::Arc;
+
+    use sui_consistent_store::{ChainId, Db, DbOptions, FrameworkSchema, PipelineTaskKey};
+    use sui_rpc_store::schema::checkpoint_summary;
+    use sui_rpc_store::schema::primitives::U64Be;
+    use sui_rpc_store::{RpcStoreReader, RpcStoreSchema};
+    use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, schema) = Db::open::<RpcStoreSchema>(dir.path(), DbOptions::default()).unwrap();
+    let mut builder = TestCheckpointBuilder::new(0);
+    let mut batch = db.batch();
+    for _ in 0..=tip {
+        let summary = builder.build_checkpoint().summary;
+        batch
+            .put(
+                &schema.checkpoint_summary,
+                &U64Be(summary.sequence_number),
+                &checkpoint_summary::store(summary.data(), summary.auth_sig()),
+            )
+            .unwrap();
+    }
+    // `RpcService::new` reads the chain id.
+    batch
+        .put(
+            &FrameworkSchema::new(db.clone()).chain_ids,
+            &PipelineTaskKey::new("test"),
+            &ChainId([1; 32]),
+        )
+        .unwrap();
+    batch.commit().unwrap();
+    crate::reader::tests::commit_every_pipeline(&db, tip);
+    let service = RpcService::new(Arc::new(RpcStoreReader::new(db, Arc::new(schema))));
+    (dir, service)
+}
+
+/// Listing options in `ascending` or descending order, with a limit above every listing the
+/// tests make.
+#[cfg(test)]
+pub(super) fn test_query_options(ascending: bool) -> sui_rpc::proto::sui::rpc::v2::QueryOptions {
+    use sui_rpc::proto::sui::rpc::v2::Ordering;
+
+    let mut options = sui_rpc::proto::sui::rpc::v2::QueryOptions::default();
+    options.ordering = Some(if ascending {
+        Ordering::Ascending
+    } else {
+        Ordering::Descending
+    } as i32);
+    options.limit = Some(100);
+    options
 }
 
 #[cfg(test)]
