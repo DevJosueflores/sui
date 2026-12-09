@@ -3059,6 +3059,13 @@ async fn build_http_servers(
         rpc_config.validate()?;
     }
 
+    // After an unclean stop the store can hold the outputs of checkpoints committed above the
+    // highest executed one, so live state may already come from them.
+    if let Some(highest_committed) = perpetual_tables.get_highest_committed_checkpoint()? {
+        state
+            .get_checkpoint_store()
+            .raise_execution_watermark(highest_committed);
+    }
     info!("starting rpc service with config: {:?}", config.rpc);
 
     // When the embedded rpc-store is active, gate checkpoint delivery on the

@@ -657,6 +657,10 @@ impl CheckpointExecutor {
             let _scope =
                 mysten_metrics::monitored_scope("CheckpointExecutor::execute_transactions");
             let (ckpt_state, tx_data) = self.load_checkpoint_transactions(checkpoint, None);
+            // Before any of the checkpoint's transactions can write live state, so a reader that
+            // reads the watermark after live state never sees data from a later checkpoint.
+            self.checkpoint_store
+                .raise_execution_watermark(ckpt_state.data.checkpoint.sequence_number);
             let unexecuted_tx_digests = self.schedule_transaction_execution(&ckpt_state, &tx_data);
             (ckpt_state, tx_data, unexecuted_tx_digests)
         };

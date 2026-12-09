@@ -105,6 +105,11 @@ impl RocksDbStore {
             .get_highest_executed_checkpoint()
             .expect("db error")
     }
+
+    /// See [`CheckpointStore::get_execution_watermark`].
+    pub fn get_execution_watermark(&self) -> CheckpointSequenceNumber {
+        self.checkpoint_store.get_execution_watermark()
+    }
 }
 
 impl ReadStore for RocksDbStore {
@@ -747,6 +752,10 @@ impl RpcStateReader for RestReadStore {
         Ok(self.state.get_chain_identifier())
     }
 
+    fn get_execution_watermark(&self) -> Result<CheckpointSequenceNumber> {
+        Ok(self.rocks.get_execution_watermark())
+    }
+
     fn indexes(&self) -> Option<&dyn RpcIndexes> {
         // The legacy `rpc-index` backend has been removed; a node serving
         // reads through `RestReadStore` exposes no index surface. Index
@@ -1263,6 +1272,10 @@ impl RpcStateReader for RpcStoreReadStore {
         // frontier -- the health check measures how far that frontier trails
         // the executed tip, so it must see the unbounded value.
         Ok(*self.rocks.get_latest_checkpoint()?.sequence_number())
+    }
+
+    fn get_execution_watermark(&self) -> Result<CheckpointSequenceNumber> {
+        Ok(self.rocks.get_execution_watermark())
     }
 
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
