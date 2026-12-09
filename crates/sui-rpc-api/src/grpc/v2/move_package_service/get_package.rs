@@ -21,8 +21,9 @@ use sui_types::object::OBJECT_START_VERSION;
 /// For a request the wait layer admitted: a package loaded by ID alone is its latest version, and
 /// a `version` is resolved through the lineage's latest version and can be one published after
 /// the admitted height, so both read live state and the answer is stamped with the execution
-/// watermark. An `at_checkpoint` above the admitted height is refused, so that answer keeps the
-/// admitted stamp.
+/// watermark. An `at_checkpoint` above the admitted height is refused, and a package ID naming a
+/// version published after the admitted height is `NotFound` with `at_checkpoint` (see
+/// [`load_package_at_checkpoint`]), so an `at_checkpoint` answer keeps the admitted stamp.
 #[tracing::instrument(skip(service, admitted))]
 pub fn get_package(
     service: &RpcService,
@@ -219,6 +220,11 @@ fn check_restore_backfill_done(service: &RpcService) -> Result<()> {
 /// whether or not the package exists, as on kv-rpc. For a request the wait
 /// layer admitted, the upper bound is at most the height it was admitted at
 /// (see [`request_upper_bound`]).
+///
+/// The lineage is found through the live object `package_id_str` names. For
+/// a request the wait layer admitted, a package ID naming a version published
+/// after the upper bound is `NotFound`: it did not exist at the admitted
+/// height, and a node that has not executed its upgrade does not store it.
 fn load_package_at_checkpoint(
     service: &RpcService,
     package_id_str: &str,
@@ -227,10 +233,8 @@ fn load_package_at_checkpoint(
 ) -> Result<MovePackage> {
     let package_id = parse_package_id(package_id_str)?;
 
-    request_upper_bound(&service.reader, admitted)?.check(at_checkpoint)?;
-    if let Some(admitted) = admitted {
-        admitted.response.served_at(at_checkpoint);
-    }
+    let upper_bound = request_upper_bound(&service.reader, admitted)?;
+    upper_bound.check(at_checkpoint)?;
 
     let indexes = service
         .reader
@@ -239,23 +243,36 @@ fn load_package_at_checkpoint(
         .ok_or_else(indexes_disabled)?;
 
     let package = load_package_by_id(service, package_id).and_then(|package| {
-        indexes
-            .get_package_at_checkpoint(package.original_package_id(), at_checkpoint)
-            .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
-            .ok_or_else(RpcError::not_found)
-            .and_then(|(version, storage_id)| {
-                // The lower bound below replaces any answer at a checkpoint it refuses; at the
-                // others, pruning has not reached the version current at `at_checkpoint`.
-                load_package_by_id_and_version(service, storage_id, version)?.ok_or_else(|| {
-                    RpcError::new(
-                        tonic::Code::Internal,
-                        format!(
-                            "package {storage_id} version {version} has a package-version index \
-                             row but no stored object"
-                        ),
-                    )
-                })
-            })
+        let original_package_id = package.original_package_id();
+        let newest_version_at = |checkpoint| {
+            indexes
+                .get_package_at_checkpoint(original_package_id, checkpoint)
+                .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))
+        };
+        let (version, storage_id) =
+            newest_version_at(at_checkpoint)?.ok_or_else(RpcError::not_found)?;
+        // A package stored at its lineage's original ID is the lineage's first version, or a
+        // system package upgraded in place under that ID, so it exists whenever a version of
+        // the lineage does.
+        if admitted.is_some()
+            && package.id() != original_package_id
+            && version < package.version().value()
+            && newest_version_at(upper_bound.highest_indexed())?
+                .is_none_or(|(newest, _)| newest < package.version().value())
+        {
+            return Err(RpcError::not_found());
+        }
+        // The lower bound below replaces any answer at a checkpoint it refuses; at the
+        // others, pruning has not reached the version current at `at_checkpoint`.
+        load_package_by_id_and_version(service, storage_id, version)?.ok_or_else(|| {
+            RpcError::new(
+                tonic::Code::Internal,
+                format!(
+                    "package {storage_id} version {version} has a package-version index \
+                     row but no stored object"
+                ),
+            )
+        })
     });
 
     service
@@ -419,6 +436,24 @@ mod tests {
             let mut batch = self.db.batch();
             batch
                 .put(&self.schema.pruning_watermark, &key, &value)
+                .unwrap();
+            batch.commit().unwrap();
+        }
+
+        /// Write the package-version index row of `original_id`'s `version` at `storage_id`,
+        /// published at `checkpoint`.
+        fn index_published_at(
+            &self,
+            original_id: ObjectID,
+            version: u64,
+            storage_id: ObjectID,
+            checkpoint: u64,
+        ) {
+            let (key, value) =
+                package_versions::store(original_id, version, storage_id, checkpoint);
+            let mut batch = self.db.batch();
+            batch
+                .put(&self.schema.package_versions, &key, &value)
                 .unwrap();
             batch.commit().unwrap();
         }
@@ -616,6 +651,43 @@ mod tests {
         .package
         .unwrap();
         assert_eq!(package.version, Some(1));
+    }
+
+    /// A user package lineage `v1` at `v1_id`, published at checkpoint 0, and `v2` at `v2_id`,
+    /// published at checkpoint 10. `at_checkpoint` 2 through `v2_id` is `NotFound` for a request
+    /// admitted below 10, since `v2_id` did not exist at the admitted height, and answers `v1`
+    /// for one admitted at or above it and for one without the header. Through `v1_id` it answers
+    /// `v1`. Every admitted answer keeps the admitted stamp.
+    #[test]
+    fn admitted_get_package_at_checkpoint_through_storage_id_published_later_is_not_found() {
+        use crate::ledger_history::query_options::admitted_at;
+
+        let v1_id = ObjectID::from_single_byte(0xA1);
+        let v2_id = ObjectID::from_single_byte(0xB2);
+        let fixture = Fixture::new(&user_package_lineage(&[v1_id, v2_id]), &[(v1_id, 1, v1_id)]);
+        fixture.index_published_at(v1_id, 2, v2_id, 10);
+        commit_every_pipeline(&fixture.db, 20);
+        let at_checkpoint_2 = |package_id: ObjectID, admitted: Option<AdmittedFloor>| {
+            let mut request = GetPackageRequest::default();
+            request.package_id = Some(package_id.to_string());
+            request.selector = Some(Selector::AtCheckpoint(2));
+            get_package(&fixture.service, request, admitted)
+                .map(|response| response.package.unwrap().version)
+                .map_err(|error| tonic::Status::from(error).code())
+        };
+        let assert_admitted = |package_id, height, expected| {
+            let admitted = admitted_at(height);
+            assert_eq!(
+                at_checkpoint_2(package_id, Some(admitted.clone())),
+                expected
+            );
+            assert_eq!(admitted.response.checkpoint(), Some(height));
+        };
+
+        assert_admitted(v2_id, 9, Err(tonic::Code::NotFound));
+        assert_admitted(v2_id, 10, Ok(Some(1)));
+        assert_admitted(v1_id, 9, Ok(Some(1)));
+        assert_eq!(at_checkpoint_2(v2_id, None), Ok(Some(1)));
     }
 
     /// `GetDatatype` loads its package at its latest version, live state, so a request the wait

@@ -22,7 +22,7 @@ use sui_types::{SYSTEM_PACKAGE_ADDRESSES, base_types::ObjectID, storage::RpcInde
 /// fails the whole request. Either way, a node without rpc indexes refuses, as does one whose
 /// indexes are empty or still backfilling history after a restore. For a request the wait layer
 /// admitted, the upper bound, and so the default checkpoint, is at most the height it was
-/// admitted at (see [`request_upper_bound`]).
+/// admitted at (see [`request_upper_bound`]), so the answer keeps the admitted stamp.
 ///
 /// The candidates are the system package ids compiled into this binary. A fullnode cannot execute
 /// past a protocol upgrade it does not know, so every system package in the data it serves is in
@@ -38,9 +38,6 @@ pub fn list_system_packages(
         .at_checkpoint
         .unwrap_or_else(|| upper_bound.highest_indexed());
     upper_bound.check(at_checkpoint)?;
-    if let Some(admitted) = &admitted {
-        admitted.response.served_at(at_checkpoint);
-    }
 
     let indexes = service
         .reader
