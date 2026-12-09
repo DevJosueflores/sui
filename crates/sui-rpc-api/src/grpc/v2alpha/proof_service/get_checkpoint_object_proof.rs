@@ -42,9 +42,6 @@ pub(super) fn get_checkpoint_object_proof(
         )
     })?;
     check_checkpoint_indexed(service, checkpoint_seq, admitted.as_ref())?;
-    if let Some(admitted) = &admitted {
-        admitted.response.served_at(checkpoint_seq);
-    }
 
     let response = prove_object_at_checkpoint(service, object_id, checkpoint_seq);
 
