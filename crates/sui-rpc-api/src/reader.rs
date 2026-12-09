@@ -740,10 +740,19 @@ impl DisplayReads {
                 )
             }),
         };
-        self.read.lock().unwrap().insert(id, read.clone());
+        let mut cached = self.read.lock().unwrap();
+        // An object's version as of a checkpoint never changes, so past the bound a read as of a
+        // checkpoint is made again instead of cached: one stream shares these reads and can
+        // render any number of items. Newest-version reads serve one response, which bounds them.
+        if self.at_checkpoint.is_none() || cached.len() < MAX_CACHED_DISPLAY_READS {
+            cached.insert(id, read.clone());
+        }
         read
     }
 }
+
+/// How many objects one [`DisplayReads`] as of a checkpoint keeps.
+const MAX_CACHED_DISPLAY_READS: usize = 1024;
 
 /// Object `id` as of the end of `checkpoint`, for [`DisplayReads::at_checkpoint`].
 fn object_at_checkpoint(
