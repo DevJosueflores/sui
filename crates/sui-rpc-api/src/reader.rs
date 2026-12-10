@@ -828,7 +828,10 @@ fn object_at_checkpoint(
     };
     let newest = match newest {
         ObjectOrTombstone::Object(object)
-            if written_at_or_before(reader.as_ref(), &object.previous_transaction, checkpoint) =>
+            if matches!(
+                written_at_or_before(reader.as_ref(), &object.previous_transaction, checkpoint),
+                Ok(true)
+            ) =>
         {
             return Ok(Some(object));
         }
@@ -889,23 +892,31 @@ fn object_from_newest_entry(
 /// an epoch that ended between the reads is placed by its checkpoint. A pruned record belongs to
 /// a checkpoint below the lowest available checkpoint, which pruning raises in the same write as
 /// it deletes the record; read after the record, it places the transaction at or below
-/// `checkpoint` only if it is at most `checkpoint + 1`. A store that cannot tell answers `false`.
+/// `checkpoint` if it is at most `checkpoint + 1`. Above that, the node cannot tell, as for any
+/// read as of a checkpoint below its floor: [`below_serving_floor`] with the lowest checkpoint
+/// whose state is intact. A store that does not track its current epoch places such a
+/// transaction at no checkpoint.
 pub(crate) fn written_at_or_before(
     reader: &dyn RpcStateReader,
     transaction: &TransactionDigest,
     checkpoint: u64,
-) -> bool {
+) -> Result<bool, crate::RpcError> {
     if let Some(written) = reader.get_transaction_checkpoint(transaction) {
-        return written <= checkpoint;
+        return Ok(written <= checkpoint);
     }
     match reader.executed_in_current_epoch(transaction) {
         Some((_, false)) => match reader.get_transaction_checkpoint(transaction) {
-            Some(written) => written <= checkpoint,
-            None => reader
-                .get_lowest_available_checkpoint()
-                .is_ok_and(|lowest_available| lowest_available <= checkpoint.saturating_add(1)),
+            Some(written) => Ok(written <= checkpoint),
+            None => {
+                let lowest_available = reader.get_lowest_available_checkpoint()?;
+                if lowest_available <= checkpoint.saturating_add(1) {
+                    Ok(true)
+                } else {
+                    Err(below_serving_floor(lowest_available - 1))
+                }
+            }
         },
-        Some((_, true)) | None => false,
+        Some((_, true)) | None => Ok(false),
     }
 }
 
@@ -1066,25 +1077,28 @@ pub(crate) mod tests {
         let in_flight = TransactionDigest::new([2; 32]);
         store.current_epoch = Some((0, vec![in_checkpoint_1, in_flight]));
 
-        assert!(!written_at_or_before(&store, &in_checkpoint_1, 0));
-        assert!(written_at_or_before(&store, &in_checkpoint_1, 1));
+        use crate::ledger_history::query_options::assert_below_serving_floor_error;
+
+        assert!(!written_at_or_before(&store, &in_checkpoint_1, 0).unwrap());
+        assert!(written_at_or_before(&store, &in_checkpoint_1, 1).unwrap());
 
         assert!(store.get_transaction_effects(&pruned).is_none());
-        assert!(written_at_or_before(&store, &pruned, 0));
+        assert!(written_at_or_before(&store, &pruned, 0).unwrap());
 
         // Its effects are absent as well, as between writing its outputs and its effects.
         assert!(store.get_transaction_effects(&in_flight).is_none());
-        assert!(!written_at_or_before(&store, &in_flight, u64::MAX));
+        assert!(!written_at_or_before(&store, &in_flight, u64::MAX).unwrap());
 
+        // Pruned past the checkpoint after `checkpoint`, the record no longer places it.
         store.lowest_available_checkpoint = 5;
-        assert!(!written_at_or_before(&store, &pruned, 3));
-        assert!(written_at_or_before(&store, &pruned, 4));
+        assert_below_serving_floor_error(written_at_or_before(&store, &pruned, 3).unwrap_err(), 4);
+        assert!(written_at_or_before(&store, &pruned, 4).unwrap());
         store.lowest_available_checkpoint = 0;
 
-        // A store that cannot tell places neither.
+        // A store that does not track its current epoch places neither.
         store.current_epoch = None;
-        assert!(!written_at_or_before(&store, &pruned, u64::MAX));
-        assert!(written_at_or_before(&store, &in_checkpoint_1, 1));
+        assert!(!written_at_or_before(&store, &pruned, u64::MAX).unwrap());
+        assert!(written_at_or_before(&store, &in_checkpoint_1, 1).unwrap());
     }
 
     /// Display reads pinned to a checkpoint use an object's newest version when the transaction

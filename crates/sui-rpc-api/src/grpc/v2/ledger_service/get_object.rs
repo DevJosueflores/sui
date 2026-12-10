@@ -373,23 +373,24 @@ fn refuse_max_version_selected_below_floor(
 
 /// Whether an exact `version` read without `at_checkpoint` may answer with `object` for a
 /// request admitted at `admitted_height`: only if the transaction that wrote it is in a
-/// checkpoint at or below that height (see [`written_at_or_before`]). The check applies whatever
-/// else the request reads, also when a live read in the same batch stamps the response with the
-/// execution watermark, so the answer to an exact-version item does not depend on the other
-/// items. A request that did not opt in (`admitted_height` is `None`) answers with every version
-/// this node holds.
+/// checkpoint at or below that height (see [`written_at_or_before`]), and refused when pruning
+/// leaves the node unable to tell. The check applies whatever else the request reads, also when
+/// a live read in the same batch stamps the response with the execution watermark, so the answer
+/// to an exact-version item does not depend on the other items. A request that did not opt in
+/// (`admitted_height` is `None`) answers with every version this node holds.
 fn visible_through(
     reader: &StateReader,
     object: &StoredObject,
     admitted_height: Option<u64>,
-) -> bool {
-    admitted_height.is_none_or(|checkpoint| {
-        written_at_or_before(
+) -> Result<bool, RpcError> {
+    match admitted_height {
+        None => Ok(true),
+        Some(checkpoint) => written_at_or_before(
             reader.inner().as_ref(),
             &object.previous_transaction,
             checkpoint,
-        )
-    })
+        ),
+    }
 }
 
 /// Refuses the request if one of `results` is `OUT_OF_RANGE`, other than `VERSION_NOT_RETAINED`,
@@ -729,7 +730,7 @@ fn get_object_impl(
         _ => read()?,
     };
     match read {
-        ObjectRead::Live(object) if !visible_through(reader, &object, exact_version_bound) => {
+        ObjectRead::Live(object) if !visible_through(reader, &object, exact_version_bound)? => {
             Err(selector.not_found(object_id).into())
         }
         ObjectRead::Live(object) => Ok(Some(service.render_object_to_proto(
