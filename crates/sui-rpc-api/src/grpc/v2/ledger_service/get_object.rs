@@ -340,10 +340,11 @@ fn load_at_checkpoint_upper_bound(
 
 /// Whether an exact `version` read without `at_checkpoint` may answer with `object` for a
 /// request admitted at `admitted_height`: only if the transaction that wrote it is in a
-/// checkpoint at or below that height (see [`written_at_or_before`]). The execution watermark a
-/// response that reads live state is stamped with does not cover a transaction in no checkpoint
-/// yet, so the check applies to such a response too. A request that did not opt in
-/// (`admitted_height` is `None`) answers with every version this node holds.
+/// checkpoint at or below that height (see [`written_at_or_before`]). The check applies whatever
+/// else the request reads, also when a live read in the same batch stamps the response with the
+/// execution watermark, so the answer to an exact-version item does not depend on the other
+/// items. A request that did not opt in (`admitted_height` is `None`) answers with every version
+/// this node holds.
 fn visible_through(
     reader: &StateReader,
     object: &StoredObject,

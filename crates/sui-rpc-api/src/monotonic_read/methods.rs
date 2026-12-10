@@ -51,7 +51,7 @@ pub struct MethodEntry {
     pub needs_rpc_indexes: bool,
     /// Every answer of the method reads live state, so the wait layer marks it
     /// ([`super::ResponseHeight::read_live_state`]) when it admits the request, and the answer is
-    /// stamped with the execution watermark.
+    /// stamped as one that read live state.
     pub reads_live_state: bool,
 }
 

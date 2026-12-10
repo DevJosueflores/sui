@@ -320,8 +320,9 @@ pub fn simulate_transaction(
                     .finish(),
             )
             .map(|mask| {
-                // Simulation reads live state, so an opted-in answer is stamped with the
-                // execution watermark, which covers Display at the newest versions.
+                // Simulation reads live state, so Display renders at the newest versions: an
+                // opted-in answer is stamped with the execution watermark, which covers them, or
+                // is unstamped on a node where no checkpoint bounds live state.
                 let display_reads = DisplayReads::latest();
                 ObjectSet::default().with_objects(
                     objects
