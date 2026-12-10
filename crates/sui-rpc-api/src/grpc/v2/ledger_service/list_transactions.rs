@@ -154,16 +154,7 @@ pub(crate) async fn list_transactions(
                     checkpoint_hi_exclusive,
                     &options,
                 )
-                .map_err(|error| {
-                    admitted_scan_error(
-                        &service,
-                        &admitted,
-                        start_checkpoint,
-                        end_checkpoint,
-                        &options,
-                        error,
-                    )
-                })
+                .map_err(|error| admitted_scan_error(&service, &admitted, error))
             })
             .await?
         }

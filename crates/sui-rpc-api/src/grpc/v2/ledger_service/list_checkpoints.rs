@@ -153,16 +153,7 @@ pub(crate) async fn list_checkpoints(
                     &options,
                     cancel,
                 )
-                .map_err(|error| {
-                    admitted_scan_error(
-                        &service,
-                        &admitted,
-                        start_checkpoint,
-                        end_checkpoint,
-                        &options,
-                        error,
-                    )
-                })
+                .map_err(|error| admitted_scan_error(&service, &admitted, error))
             })
             .await?
         }

@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::ledger_history::query_options::refuse_pruned_past_admitted;
 use crate::ledger_history::query_options::request_upper_bound;
 use crate::monotonic_read::AdmittedFloor;
 use crate::reader::indexes_disabled;
@@ -47,10 +48,11 @@ pub fn list_system_packages(
 
     let system_packages = system_package_versions(indexes, at_checkpoint);
 
-    service
-        .reader
-        .at_checkpoint_lower_bound()?
-        .check(at_checkpoint)?;
+    let lower_bound = service.reader.at_checkpoint_lower_bound()?;
+    if let Some(admitted) = &admitted {
+        refuse_pruned_past_admitted(admitted.response.admitted(), lower_bound.lowest_intact())?;
+    }
+    lower_bound.check(at_checkpoint)?;
     system_packages.map(ListSystemPackagesResponse::new)
 }
 

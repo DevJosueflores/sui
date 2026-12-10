@@ -505,7 +505,7 @@ impl AtCheckpointLowerBound {
 
     /// The lowest checkpoint whose object state is intact: the one just below
     /// `lowest_available`, or 0.
-    fn lowest_intact(&self) -> u64 {
+    pub(crate) fn lowest_intact(&self) -> u64 {
         self.lowest_available.saturating_sub(1)
     }
 }

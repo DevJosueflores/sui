@@ -304,6 +304,16 @@ fn read_objects(
     apply_at_checkpoint_lower_bound(service, requests, upper_bound.as_ref(), &mut results)?;
     if let Some(admitted) = admitted {
         refuse_out_of_range_below_floor(&results, admitted)?;
+        // An item refused as not ready, such as an exact version pruning left unplaceable
+        // below the admitted height, is retried with the whole request: inside a stamped
+        // response, no client retries one item.
+        if let Some(position) = results.iter().position(|result| {
+            result
+                .as_ref()
+                .is_err_and(|error| error.has_reason(ErrorReason::NotReady))
+        }) {
+            return Err(results.swap_remove(position).unwrap_err());
+        }
     }
     Ok(results)
 }
@@ -2626,6 +2636,38 @@ mod admitted_floor_tests {
             get_object(&service, request(id, Some(mutated)), Some(admitted.clone())).unwrap();
         assert_eq!(response.object.unwrap().version, Some(mutated));
         assert_eq!(admitted.response.checkpoint(), Some(1));
+    }
+
+    /// An exact version whose transaction's checkpoint record is pruned, while the lowest
+    /// available checkpoint is past the checkpoint after the admitted height, cannot be placed
+    /// below that height: the request is refused as a pruning race, which a retry passes, also
+    /// when the version is one item of a batch.
+    #[test]
+    fn exact_version_pruning_left_unplaceable_refuses_the_whole_request() {
+        let (mut store, id, [created, mutated]) = store_with_object_written_in_two_checkpoints();
+        for object in &mut store.objects {
+            if object.id() == id.into() && object.version().value() == created {
+                object.previous_transaction = sui_types::digests::TransactionDigest::new([9; 32]);
+            }
+        }
+        store.current_epoch = Some((0, Vec::new()));
+        store.lowest_available_checkpoint = 2;
+        let service = store.into_service();
+        let pruning_race = |error: RpcError| {
+            assert_refusal(
+                error,
+                tonic::Code::Unavailable,
+                ErrorReason::NotReady,
+                "pruning_race",
+            )
+        };
+
+        pruning_race(
+            get_object(&service, request(id, Some(created)), Some(admitted_at(0))).unwrap_err(),
+        );
+        let mut batch = BatchGetObjectsRequest::default();
+        batch.requests = vec![request(id, Some(mutated)), request(id, Some(created))];
+        pruning_race(batch_get_objects(&service, batch, Some(admitted_at(0))).unwrap_err());
     }
 
     /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer refuses the request as the

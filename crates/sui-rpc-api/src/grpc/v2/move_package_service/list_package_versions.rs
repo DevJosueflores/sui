@@ -5,8 +5,8 @@ use std::ops::{Bound, Range};
 
 use super::{load_package_by_id, parse_package_id};
 use crate::ledger_history::query_options::{
-    ScanBounds, above_latest_available, below_serving_floor, request_upper_bound,
-    validate_checkpoint_bounds,
+    ScanBounds, above_latest_available, below_serving_floor, refuse_pruned_past_admitted,
+    request_upper_bound, validate_checkpoint_bounds,
 };
 use crate::monotonic_read::AdmittedFloor;
 use crate::reader::{AtCheckpointLowerBound, indexes_disabled};
@@ -996,6 +996,17 @@ pub fn list_package_versions(
             |lowest_start| after_cursor_bounds_listing_from(service, &request, lowest_start),
         )?;
     }
+    // A request the wait layer admitted lists versions up to its admitted height; once pruning
+    // passes that height, a system package upgraded in place since may have no stored version
+    // left in the range, and the listing would come back short.
+    if let Some(admitted) = &admitted
+        && !pages_by_token(&request)
+    {
+        refuse_pruned_past_admitted(
+            admitted.response.admitted(),
+            service.reader.at_checkpoint_lower_bound()?.lowest_intact(),
+        )?;
+    }
     listing
 }
 
@@ -1331,6 +1342,14 @@ fn list_all_package_versions(
     let lowest_available = inner
         .get_lowest_available_checkpoint_objects()?
         .max(inner.get_lowest_checkpoint_with_index_history()?);
+    // Pruning that passes the height a request was admitted at leaves its window, which ends
+    // there, below the lowest available checkpoint, so the listing would come back empty.
+    if let Some(admitted) = admitted {
+        refuse_pruned_past_admitted(
+            admitted.response.admitted(),
+            lowest_available.saturating_sub(1),
+        )?;
+    }
 
     // While a restore is still backfilling history, the index ends at the checkpoint the
     // backfill has reached, below the checkpoints the node serves elsewhere, and the versions

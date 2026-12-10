@@ -10,6 +10,7 @@ use crate::RpcService;
 use crate::error::CheckpointNotFoundError;
 use crate::grpc::v2::render::RenderContext;
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::ledger_history::query_options::refuse_pruned_past_admitted;
 use crate::monotonic_read::AdmittedFloor;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
@@ -89,6 +90,9 @@ pub(crate) fn read_stored_checkpoint(
     if let Some(sequence_number) = sequence_number
         && sequence_number < lowest_available_checkpoint
     {
+        if let Some(admitted) = admitted {
+            refuse_pruned_past_admitted(admitted.response.admitted(), lowest_available_checkpoint)?;
+        }
         return Err(below_serving_floor(lowest_available_checkpoint));
     }
     checkpoint
@@ -452,6 +456,30 @@ mod tests {
         assert_eq!(admitted.response.checkpoint(), Some(0));
 
         assert_eq!(latest(None), Some(1));
+    }
+
+    /// Once pruning passes the height a request was admitted at, its latest checkpoint is refused
+    /// as a pruning race, which a retry admitted at a later height passes, rather than as pruned.
+    #[test]
+    fn latest_checkpoint_pruned_past_the_admitted_height_is_retryable() {
+        let service = StubStore {
+            lowest_available_checkpoint: 1,
+            ..StubStore::with_checkpoints(StubStore::two_checkpoints())
+        }
+        .into_service();
+
+        let error = get_checkpoint(
+            &service,
+            GetCheckpointRequest::default(),
+            Some(admitted_at(0)),
+        )
+        .unwrap_err();
+        crate::reader::assert_refusal(
+            error,
+            tonic::Code::Unavailable,
+            ErrorReason::NotReady,
+            "pruning_race",
+        );
     }
 
     /// A request without the header reads the latest executed checkpoint as the latest one, and a

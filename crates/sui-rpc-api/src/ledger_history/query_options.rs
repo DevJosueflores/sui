@@ -327,6 +327,29 @@ pub(crate) fn request_upper_bound(
     })
 }
 
+/// `UNAVAILABLE` / `NOT_READY` ([`crate::reader::NotReadyCause::PruningRace`]) if pruning has
+/// passed `admitted_height`, the height the wait layer admitted a request at:
+/// `lowest_intact`, read after the request's reads, is the lowest checkpoint whose data they
+/// need, and it is above that height. Reads bounded by the admitted height can then find their
+/// data pruned, and answer with a refusal that says the data is gone or with nothing, while a
+/// retry admitted at a later height gets the answer, or the refusal that stands without pruning
+/// in between.
+pub(crate) fn refuse_pruned_past_admitted(
+    admitted_height: u64,
+    lowest_intact: u64,
+) -> Result<(), RpcError> {
+    if lowest_intact <= admitted_height {
+        return Ok(());
+    }
+    Err(crate::reader::not_ready(
+        crate::reader::NotReadyCause::PruningRace,
+        format!(
+            "pruning passed checkpoint {admitted_height}, the height this request was admitted \
+             at; retry"
+        ),
+    ))
+}
+
 /// An [`ErrorInfo`] in the [`ErrorReason::DOMAIN`] domain with `reason` and `metadata`.
 pub(crate) fn ledger_error_info<const N: usize>(
     reason: ErrorReason,

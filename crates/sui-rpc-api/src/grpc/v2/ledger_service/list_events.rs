@@ -147,16 +147,7 @@ pub(crate) async fn list_events(
                     unfiltered_row_scan_budget,
                     &options,
                 )
-                .map_err(|error| {
-                    admitted_scan_error(
-                        &service,
-                        &admitted,
-                        start_checkpoint,
-                        end_checkpoint,
-                        &options,
-                        error,
-                    )
-                })
+                .map_err(|error| admitted_scan_error(&service, &admitted, error))
             })
             .await?
         }

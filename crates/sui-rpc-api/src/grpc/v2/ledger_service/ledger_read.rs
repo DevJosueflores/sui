@@ -11,14 +11,12 @@ use crate::ErrorReason;
 use crate::RpcError;
 use crate::RpcService;
 use crate::ledger_history::cursor::LedgerPoint;
-use crate::ledger_history::query_options::QueryOptions;
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::ledger_history::query_options::refuse_pruned_past_admitted;
 use crate::ledger_history::row_placement::RowPlacement;
 use crate::monotonic_read::AdmittedFloor;
-use crate::reader::NotReadyCause;
 use crate::reader::index_empty;
 use crate::reader::indexes_disabled;
-use crate::reader::not_ready;
 
 pub(super) fn storage_error(e: impl std::fmt::Display) -> RpcError {
     RpcError::new(tonic::Code::Internal, e.to_string())
@@ -50,51 +48,31 @@ pub(super) fn admitted_checkpoint_hi_exclusive(
 }
 
 /// `error`, the result of resolving the scan of a request the wait layer admitted, as the
-/// request's answer: [`window_pruned_past_admitted`] against this server's serving floor.
+/// request's answer. The request lists nothing above its admitted height, so pruning that
+/// passes that height after admission refuses its window as wholly below the serving floor
+/// ([`reject_window_below_floor`]); such a refusal is [`refuse_pruned_past_admitted`]'s. Any
+/// other `error` is returned as it is.
 pub(super) fn admitted_scan_error(
     service: &RpcService,
     admitted: &AdmittedFloor,
-    start_checkpoint: Option<u64>,
-    end_checkpoint: Option<u64>,
-    options: &QueryOptions,
     error: RpcError,
 ) -> RpcError {
-    window_pruned_past_admitted(
-        error,
-        has_explicit_lower_bound(start_checkpoint, options),
-        end_checkpoint,
-        admitted.response.admitted(),
-        || service.reader.get_lowest_available_checkpoint(),
-    )
+    window_pruned_past_admitted(error, admitted.response.admitted(), || {
+        service.reader.get_lowest_available_checkpoint()
+    })
 }
 
-/// A request the wait layer admitted at `admitted_height` lists nothing above it, so its window
-/// ends at the checkpoint after it. Pruning can pass that height after the request is admitted,
-/// and the window is then refused as wholly below the serving floor
-/// ([`reject_window_below_floor`]). When only the admitted height put it there (the request
-/// sets no lower bound of its own, and its exclusive `end_checkpoint`, if set, is above the
-/// floor), a retry admitted at a later height is served, so the refusal is
-/// [`NotReadyCause::PruningRace`]. Any other `error` is returned as it is.
+/// [`admitted_scan_error`] against the serving floor `floor` returns.
 fn window_pruned_past_admitted(
     error: RpcError,
-    explicit_lower_bound: bool,
-    end_checkpoint: Option<u64>,
     admitted_height: u64,
     floor: impl FnOnce() -> Result<u64, RpcError>,
 ) -> RpcError {
-    if explicit_lower_bound || !error.has_reason(ErrorReason::BelowEarliestAvailable) {
+    if !error.has_reason(ErrorReason::BelowEarliestAvailable) {
         return error;
     }
-    match floor() {
-        Ok(floor) if floor > admitted_height && end_checkpoint.is_none_or(|end| end > floor) => {
-            not_ready(
-                NotReadyCause::PruningRace,
-                format!(
-                    "pruning passed checkpoint {admitted_height}, the height this request was \
-                     admitted at; retry"
-                ),
-            )
-        }
+    match floor().map(|floor| refuse_pruned_past_admitted(admitted_height, floor)) {
+        Ok(Err(retryable)) => retryable,
         _ => error,
     }
 }
@@ -681,34 +659,23 @@ mod tests {
         reject_window_below_floor(&(0..10), true, unread_floor).unwrap();
     }
 
-    /// An admitted window refused as wholly below the floor because pruning passed the admitted
-    /// height 5 is retryable. The refusal stands when the request's own `end_checkpoint` or lower
-    /// bound puts the window below the floor, when the floor is at or below the admitted
-    /// height, and for any other error.
+    /// A window refused as wholly below the floor once pruning passed the admitted height 5 is
+    /// retryable, whatever bounds the request set: a retry gets the refusal that stands without
+    /// pruning in between. The refusal stands while the floor is at or below the admitted height,
+    /// and any other error stands.
     #[test]
     fn window_pruned_past_the_admitted_height_is_retryable() {
-        let pruned = |explicit_lower_bound, end_checkpoint, floor| {
-            window_pruned_past_admitted(
-                below_serving_floor(floor),
-                explicit_lower_bound,
-                end_checkpoint,
-                5,
-                || Ok(floor),
-            )
-        };
+        let pruned =
+            |floor| window_pruned_past_admitted(below_serving_floor(floor), 5, || Ok(floor));
 
-        for end_checkpoint in [None, Some(9)] {
-            crate::reader::assert_refusal(
-                pruned(false, end_checkpoint, 8),
-                tonic::Code::Unavailable,
-                ErrorReason::NotReady,
-                "pruning_race",
-            );
-        }
-        assert_below_serving_floor_error(pruned(false, Some(8), 8), 8);
-        assert_below_serving_floor_error(pruned(true, None, 8), 8);
-        assert_below_serving_floor_error(pruned(false, None, 5), 5);
-        let other = window_pruned_past_admitted(past_tip(), false, None, 5, || Ok(8));
+        crate::reader::assert_refusal(
+            pruned(8),
+            tonic::Code::Unavailable,
+            ErrorReason::NotReady,
+            "pruning_race",
+        );
+        assert_below_serving_floor_error(pruned(5), 5);
+        let other = window_pruned_past_admitted(past_tip(), 5, || Ok(8));
         assert_eq!(other.code(), tonic::Code::OutOfRange);
         assert!(!other.has_reason(ErrorReason::NotReady));
     }
