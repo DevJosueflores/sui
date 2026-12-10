@@ -195,6 +195,12 @@ where
                             admission.refuse_uncertified_live_state(entry.group),
                         )
                         .into_http();
+                    } else {
+                        let outcome = match waited {
+                            Some(_) => "served_after_wait",
+                            None => "served_without_wait",
+                        };
+                        admission.count(entry.group, outcome, "");
                     }
                     response
                 }
@@ -249,7 +255,8 @@ fn is_answer(status: http::StatusCode, headers: &HeaderMap, name_service: bool) 
 impl Admission {
     /// Admits the request for the method with `entry` and `headers`, or refuses it. Returns what
     /// it admitted the request at, `None` for a request without the header. Sets `waited` to how
-    /// long it held the request, if it did.
+    /// long it held the request, if it did. A refusal is counted here; a served request is
+    /// counted once the layer knows its answer is not replaced by a refusal.
     async fn admit(
         &self,
         entry: MethodEntry,
@@ -281,7 +288,6 @@ impl Admission {
             GroupHeight::NotReady(cause) => return Err(self.refuse_not_ready(group, cause)),
         };
         if current >= floor {
-            self.count(group, "served_without_wait", "");
             return Ok(Some(self.admitted(entry, floor, current)));
         }
         if floor - current > self.max_lag && !self.stores_within_max_lag(group, floor, current) {
@@ -301,7 +307,6 @@ impl Admission {
         let after = *height.borrow();
         match after {
             GroupHeight::Ready(height) if height >= floor => {
-                self.count(group, "served_after_wait", "");
                 Ok(Some(self.admitted(entry, floor, height)))
             }
             GroupHeight::Ready(height) => Err(self.refuse_floor(group, "timed_out", floor, height)),
@@ -650,24 +655,27 @@ mod tests {
         has_rpc_indexes: bool,
         path: &str,
         headers: &[(&str, &str)],
-        handler: impl Fn(&AdmittedFloor) -> tonic::Code + Copy + Send + 'static,
+        handler: impl Fn(&AdmittedFloor) -> tonic::Code + Clone + Send + 'static,
     ) -> http::Response<()> {
         let layer = MonotonicReadLayer::new(heights.into(), store, has_rpc_indexes, WAIT, 1, None);
         // The service echoes what the layer admitted the request at.
-        let service = layer.layer(service_fn(move |request: http::Request<()>| async move {
-            let admitted = request.extensions().get::<AdmittedFloor>().cloned();
-            let code = admitted.as_ref().map_or(tonic::Code::Ok, handler);
-            let mut response = if code == tonic::Code::Ok {
-                http::Response::new(())
-            } else {
-                let response = tonic::Status::new(code, "").into_http::<()>();
-                let (parts, _) = response.into_parts();
-                http::Response::from_parts(parts, ())
-            };
-            if let Some(admitted) = admitted {
-                response.extensions_mut().insert(admitted);
+        let service = layer.layer(service_fn(move |request: http::Request<()>| {
+            let handler = handler.clone();
+            async move {
+                let admitted = request.extensions().get::<AdmittedFloor>().cloned();
+                let code = admitted.as_ref().map_or(tonic::Code::Ok, handler);
+                let mut response = if code == tonic::Code::Ok {
+                    http::Response::new(())
+                } else {
+                    let response = tonic::Status::new(code, "").into_http::<()>();
+                    let (parts, _) = response.into_parts();
+                    http::Response::from_parts(parts, ())
+                };
+                if let Some(admitted) = admitted {
+                    response.extensions_mut().insert(admitted);
+                }
+                Ok::<_, Infallible>(response)
             }
-            Ok::<_, Infallible>(response)
         }));
         let mut request = http::Request::builder().uri(path);
         for (name, value) in headers {
@@ -1004,8 +1012,8 @@ mod tests {
 
     /// The layer marks the answer of a method whose table entry reads live state before the
     /// handler runs, so the handler reports nothing and its answers, `NOT_FOUND` included, are
-    /// stamped with the execution watermark. Refusals carry no stamp, and while no checkpoint
-    /// bounds live state, answers are refused.
+    /// stamped with the execution watermark. While no checkpoint bounds live state, answers are
+    /// refused.
     #[tokio::test(start_paused = true)]
     async fn answers_of_live_methods_are_stamped_with_the_execution_watermark() {
         let heights = &heights(Some(4));
@@ -1036,17 +1044,76 @@ mod tests {
         let response = respond("3", |_| tonic::Code::NotFound).await;
         assert_eq!(stamp(&response), Some(9));
 
-        // Refusals from the handler and from the layer.
-        let response = respond("3", |_| tonic::Code::Unavailable).await;
-        assert_eq!(stamp(&response), None);
-        let response = respond("100", |_| tonic::Code::Ok).await;
-        assert!(tonic::Status::from_header_map(response.headers()).is_some());
-        assert_eq!(stamp(&response), None);
-
         *store.execution_watermark.lock().unwrap() = None;
         let response = respond("3", |_| tonic::Code::Ok).await;
         assert!(tonic::Status::from_header_map(response.headers()).is_some());
         assert_eq!(stamp(&response), None);
+    }
+
+    /// The execution watermark that stamps an answer that read live state is read after the
+    /// handler returns, so it covers every live read the handler made.
+    #[tokio::test(start_paused = true)]
+    async fn live_answers_are_stamped_with_the_watermark_read_after_the_handler() {
+        let store = Arc::new(TestStore::default());
+        *store.execution_watermark.lock().unwrap() = Some(9);
+        let handler = {
+            let store = store.clone();
+            move |admitted: &AdmittedFloor| {
+                admitted.response.read_live_state();
+                *store.execution_watermark.lock().unwrap() = Some(12);
+                tonic::Code::Ok
+            }
+        };
+        let response = respond_with(
+            &heights(Some(4)),
+            store,
+            true,
+            GET_CHECKPOINT,
+            &[(X_SUI_MIN_CHECKPOINT, "3")],
+            handler,
+        )
+        .await;
+        assert_eq!(stamp(&response), Some(12));
+    }
+
+    /// On a node where no checkpoint bounds live state, an answer that read live state and is
+    /// replaced by the `uncertified_live_state` refusal is counted as that refusal only.
+    #[tokio::test(start_paused = true)]
+    async fn refused_live_answer_is_counted_only_as_a_refusal() {
+        let metrics = Arc::new(MonotonicReadMetrics::new(&Registry::new()));
+        let heights = heights(Some(4));
+        let layer = MonotonicReadLayer::new(
+            (&heights).into(),
+            Arc::new(TestStore::default()),
+            true,
+            WAIT,
+            1,
+            Some(metrics.clone()),
+        );
+        let service = layer.layer(service_fn(|_: http::Request<()>| async {
+            Ok::<_, Infallible>(http::Response::new(()))
+        }));
+        for path in [VERIFY_SIGNATURE, GET_CHECKPOINT] {
+            let request = http::Request::builder()
+                .uri(path)
+                .header(X_SUI_MIN_CHECKPOINT, "3")
+                .body(())
+                .unwrap();
+            service.clone().oneshot(request).await.unwrap();
+        }
+        let count = |group: MethodGroup, outcome: &str, cause: &str| {
+            metrics
+                .outcomes
+                .with_label_values(&[group.as_str(), outcome, cause])
+                .get()
+        };
+        let uncertified = NotServedHereCause::UncertifiedLiveState.as_str();
+        assert_eq!(
+            count(MethodGroup::NonLedger, "not_served_here", uncertified),
+            1
+        );
+        assert_eq!(count(MethodGroup::NonLedger, "served_without_wait", ""), 0);
+        assert_eq!(count(MethodGroup::Tip, "served_without_wait", ""), 1);
     }
 
     /// While the watermark is the last checkpoint of epoch 0 (9) and the node holds no summary
