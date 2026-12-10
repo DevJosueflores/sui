@@ -20,9 +20,9 @@
 //!   answer is stamped with (`AdmittedFloor`). Once the handler returns, it stamps each answer
 //!   with `x-sui-checkpoint-height` and the epoch and timestamps of that checkpoint. An answer
 //!   that read live state at an epoch's last checkpoint is stamped with the next epoch's first
-//!   checkpoint; on a node where no checkpoint bounds live state, such an answer is refused, or
-//!   sent unstamped to a request that accepts executed finality. Subscriptions are never
-//!   stamped.
+//!   checkpoint. On a node where no checkpoint bounds live state, an answer that read live state
+//!   is refused, or sent unstamped to a request that accepts executed finality. Subscriptions
+//!   are never stamped.
 
 mod heights;
 mod layer;

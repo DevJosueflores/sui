@@ -204,8 +204,10 @@ fn epoch_start_system_state(epoch_info: EpochInfo) -> Option<SuiSystemState> {
 }
 
 /// `epoch_info` as of the end of `checkpoint`, for an answer that holds nothing newer than it:
-/// `None` if the epoch starts after `checkpoint`, and without its end-of-epoch fields if it ends
-/// after `checkpoint`, as if its last checkpoint were not indexed yet.
+/// `None` if the epoch starts after `checkpoint`. An epoch whose end is not recorded at or below
+/// `checkpoint` was running then: its row loses its end-of-epoch fields, as if its last
+/// checkpoint were not indexed yet, and its system state, which the row holds only as of the
+/// epoch's start, while the state of a running epoch is the one as of `checkpoint`.
 fn epoch_info_as_of(epoch_info: EpochInfo, checkpoint: u64) -> Option<EpochInfo> {
     if epoch_info
         .start_checkpoint
@@ -215,7 +217,7 @@ fn epoch_info_as_of(epoch_info: EpochInfo, checkpoint: u64) -> Option<EpochInfo>
     }
     if epoch_info
         .end_checkpoint
-        .is_none_or(|end| end <= checkpoint)
+        .is_some_and(|end| end <= checkpoint)
     {
         return Some(epoch_info);
     }
@@ -225,7 +227,6 @@ fn epoch_info_as_of(epoch_info: EpochInfo, checkpoint: u64) -> Option<EpochInfo>
         start_timestamp_ms: epoch_info.start_timestamp_ms,
         start_checkpoint: epoch_info.start_checkpoint,
         reference_gas_price: epoch_info.reference_gas_price,
-        system_state: epoch_info.system_state,
         ..EpochInfo::default()
     })
 }
@@ -519,8 +520,9 @@ mod tests {
     }
 
     /// As of a checkpoint inside an epoch, the epoch's row keeps its start and loses every
-    /// end-of-epoch field; as of its last checkpoint or later the row is whole; as of a
-    /// checkpoint before its start the epoch does not exist.
+    /// end-of-epoch field and its start system state, as a row whose end is not recorded does;
+    /// as of its last checkpoint or later the row is whole; as of a checkpoint before its start
+    /// the epoch does not exist.
     #[test]
     fn epoch_info_as_of_hides_data_above_the_checkpoint() {
         let ended = EpochInfo {
@@ -531,6 +533,9 @@ mod tests {
             start_checkpoint: Some(5),
             end_checkpoint: Some(10),
             reference_gas_price: Some(1000),
+            system_state: Some(SuiSystemState::V1(
+                sui_types::sui_system_state::mock::sui_system_state_inner_v1(),
+            )),
             tx_hi: Some(42),
             safe_mode: Some(false),
             epoch_commitments: Some(Vec::new()),
@@ -538,24 +543,30 @@ mod tests {
             total_gas_fees: Some(8),
             ..EpochInfo::default()
         };
+        let running_at_start = EpochInfo {
+            epoch: 3,
+            protocol_version: Some(7),
+            start_timestamp_ms: Some(100),
+            start_checkpoint: Some(5),
+            reference_gas_price: Some(1000),
+            ..EpochInfo::default()
+        };
 
         assert_eq!(epoch_info_as_of(ended.clone(), 10), Some(ended.clone()));
         assert_eq!(epoch_info_as_of(ended.clone(), 11), Some(ended.clone()));
         assert_eq!(
             epoch_info_as_of(ended.clone(), 9),
-            Some(EpochInfo {
-                epoch: 3,
-                protocol_version: Some(7),
-                start_timestamp_ms: Some(100),
-                start_checkpoint: Some(5),
-                reference_gas_price: Some(1000),
-                ..EpochInfo::default()
-            })
+            Some(running_at_start.clone())
         );
         assert_eq!(
-            epoch_info_as_of(ended.clone(), 5).unwrap().end_checkpoint,
-            None
+            epoch_info_as_of(ended.clone(), 5),
+            Some(running_at_start.clone())
         );
+        let unended = EpochInfo {
+            end_checkpoint: None,
+            ..ended.clone()
+        };
+        assert_eq!(epoch_info_as_of(unended, 20), Some(running_at_start));
         assert_eq!(epoch_info_as_of(ended, 4), None);
     }
 }
