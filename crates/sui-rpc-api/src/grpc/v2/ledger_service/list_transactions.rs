@@ -56,6 +56,7 @@ use super::chunked_scan::resolve_before_stream;
 use super::chunked_scan::scan_limit_or_range;
 use super::chunked_scan::spawn_list_chunk;
 use super::ledger_read::admitted_checkpoint_hi_exclusive;
+use super::ledger_read::admitted_scan_error;
 use super::ledger_read::checkpoint_hi_exclusive;
 use super::ledger_read::checkpoint_to_tx_boundary;
 use super::ledger_read::clamp_to_serving_floor;
@@ -153,6 +154,16 @@ pub(crate) async fn list_transactions(
                     checkpoint_hi_exclusive,
                     &options,
                 )
+                .map_err(|error| {
+                    admitted_scan_error(
+                        &service,
+                        &admitted,
+                        start_checkpoint,
+                        end_checkpoint,
+                        &options,
+                        error,
+                    )
+                })
             })
             .await?
         }
