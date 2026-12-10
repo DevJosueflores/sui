@@ -355,8 +355,8 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
             }
         }
         assert_eq!(end_reason, Some(QueryEndReason::LedgerTip));
-        // Every checkpoint holds at least its consensus commit prologue, so a listing that
-        // covers every checkpoint up to its stamp lists a transaction of the stamped checkpoint.
+        // Every checkpoint holds at least one transaction, so a listing that covers every
+        // checkpoint up to its stamp lists a transaction of the stamped checkpoint.
         assert_eq!(highest_listed, Some(listing_stamp));
     }
 
@@ -386,7 +386,7 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
     .await;
 
     for _ in 0..10 {
-        // The clock changes in every checkpoint.
+        // The consensus commit prologue writes the clock, so its newest version is recent.
         let response = client
             .get_object(at_floor(
                 GetObjectRequest::new(&"0x6".parse().unwrap()).with_read_mask(

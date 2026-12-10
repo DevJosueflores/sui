@@ -141,7 +141,8 @@ pub fn list_dynamic_fields(
         };
 
     // A snapshot read loads each field and child object at the version its index row names, so
-    // the answer holds nothing newer than the snapshot.
+    // the answer holds nothing newer than its stamp, the later of the snapshot and the admitted
+    // height.
     let pinned = resolve_state_read(reader.as_ref(), pin, admitted.as_ref(), true)?;
     // A request without a pin pages with the legacy token even when it reads the newest
     // snapshot, so a later page sent without `x-sui-min-checkpoint` resumes in current state.

@@ -175,13 +175,13 @@ where
             let Some(entry) = method_entry(path) else {
                 return ready_inner.call(request).await;
             };
-            let name_service = path.starts_with(NAME_SERVICE_PREFIX);
-            let accepts_uncertified = entry.group == MethodGroup::Simulation
-                || crate::finality::asks_for_executed(request.headers());
             let mut waited = None;
             let mut response = match admission.admit(entry, request.headers(), &mut waited).await {
                 Ok(None) => ready_inner.call(request).await?,
                 Ok(Some(admitted)) => {
+                    let name_service = path.starts_with(NAME_SERVICE_PREFIX);
+                    let accepts_uncertified = entry.group == MethodGroup::Simulation
+                        || crate::finality::asks_for_executed(request.headers());
                     let response_height = admitted.response.clone();
                     request.extensions_mut().insert(admitted);
                     let mut response = ready_inner.call(request).await?;
@@ -221,11 +221,11 @@ const NAME_SERVICE_PREFIX: &str = "/sui.rpc.v2.NameService/";
 /// What [`Admission::stamp`] wrote on an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stamped {
-    Yes,
+    /// The answer carries a stamp, or no stamp because the execution watermark could not be
+    /// read.
+    Done,
     /// The answer read live state, and no checkpoint bounds this node's live state.
     LiveStateUnbounded,
-    /// The answer read live state, and the execution watermark could not be read.
-    WatermarkUnreadable,
 }
 
 /// Whether the response with HTTP `status` and `headers` is an answer, which is stamped, rather
@@ -377,7 +377,7 @@ impl Admission {
                 checkpoint,
                 summary.map(|summary| (summary.epoch, summary.timestamp_ms)),
             );
-            return Stamped::Yes;
+            return Stamped::Done;
         }
 
         let watermark = match self.store.execution_watermark() {
@@ -385,8 +385,18 @@ impl Admission {
             Ok(None) => return Stamped::LiveStateUnbounded,
             Err(e) => {
                 tracing::warn!("failed to read the execution watermark to stamp an answer: {e}");
-                return Stamped::WatermarkUnreadable;
+                return Stamped::Done;
             }
+        };
+        let (checkpoint, epoch_and_timestamp_ms) = match self.store.checkpoint_summary(watermark) {
+            Some(summary) if summary.ends_epoch => (
+                watermark + 1,
+                Some((summary.epoch + 1, summary.timestamp_ms)),
+            ),
+            summary => (
+                watermark,
+                summary.map(|summary| (summary.epoch, summary.timestamp_ms)),
+            ),
         };
         if let Some(metrics) = &self.metrics
             && let GroupHeight::Ready(history) = *self.heights.get(MethodGroup::History).borrow()
@@ -394,21 +404,10 @@ impl Admission {
             metrics
                 .execution_watermark_lead_checkpoints
                 .with_label_values(&[group.as_str()])
-                .observe(watermark.saturating_sub(history) as f64);
+                .observe(checkpoint.saturating_sub(history) as f64);
         }
-        match self.store.checkpoint_summary(watermark) {
-            Some(summary) if summary.ends_epoch => insert_checkpoint_headers(
-                headers,
-                watermark + 1,
-                Some((summary.epoch + 1, summary.timestamp_ms)),
-            ),
-            summary => insert_checkpoint_headers(
-                headers,
-                watermark,
-                summary.map(|summary| (summary.epoch, summary.timestamp_ms)),
-            ),
-        }
-        Stamped::Yes
+        insert_checkpoint_headers(headers, checkpoint, epoch_and_timestamp_ms);
+        Stamped::Done
     }
 
     fn refuse_uncertified_live_state(&self, group: MethodGroup) -> RpcError {

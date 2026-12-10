@@ -473,7 +473,9 @@ impl CheckpointStore {
 
     /// Raises [`Self::get_execution_watermark`] to `checkpoint`. Call it before any transaction of
     /// `checkpoint` is scheduled, and at startup with the highest checkpoint whose outputs are
-    /// committed. The executor runs several checkpoints at once, so the value only grows.
+    /// committed. After an unclean stop, that startup value can be above checkpoints the executor
+    /// schedules again, and the executor runs several checkpoints at once, so a call never lowers
+    /// the value.
     pub fn raise_execution_watermark(&self, checkpoint: CheckpointSequenceNumber) {
         self.execution_watermark
             .fetch_max(checkpoint, Ordering::SeqCst);

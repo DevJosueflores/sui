@@ -14,10 +14,11 @@
 //! - A `StateService` read pinned to an index snapshot (`at_checkpoint`, a page token's
 //!   snapshot, or the newest snapshot) raises H to the snapshot's checkpoint
 //!   ([`ResponseHeight::served_at`]).
-//! - A read of live state, which cannot be bounded by a checkpoint, stamps the execution
-//!   watermark, which the wait layer reads after the handler returns
-//!   ([`ResponseHeight::read_live_state`]). The wait layer marks the answers of methods that
-//!   always read live state when it admits their requests.
+//! - A read of live state, which cannot be bounded by a checkpoint, stamps the later of the
+//!   execution watermark, which the wait layer reads after the handler returns, and the highest
+//!   checkpoint the answer served data at ([`ResponseHeight::read_live_state`]). At an epoch's
+//!   last checkpoint, the stamp is the next checkpoint. The wait layer marks the answers of
+//!   methods that always read live state when it admits their requests.
 //!
 //! The handler shares the state with the wait layer through the request's extensions, so a
 //! handler's error answers (`NOT_FOUND`) are stamped the same way as its `OK` answers.
@@ -62,8 +63,8 @@ impl ResponseHeight {
         self.0.served.fetch_max(checkpoint, Ordering::SeqCst);
     }
 
-    /// The answer reads live state: it is stamped with the execution watermark read after the
-    /// handler returns.
+    /// The answer reads live state: it is stamped with the later of [`Self::served`] and the
+    /// execution watermark read after the handler returns.
     pub(crate) fn read_live_state(&self) {
         self.0.reads_live_state.store(true, Ordering::SeqCst);
     }

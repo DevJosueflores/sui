@@ -16,8 +16,10 @@ use sui_rpc::headers::{
     X_SUI_TIMESTAMP_MS,
 };
 
-/// Whether the monotonic-read wait layer stamps the response to a request: on a server that
-/// honors `x-sui-min-checkpoint`, a request that carries it to a method in the method table.
+/// Whether the monotonic-read wait layer owns the checkpoint headers of the response to a
+/// request: on a server that honors `x-sui-min-checkpoint`, a request that carries it to a method
+/// in the method table. The wait layer stamps the answers among those responses that it can
+/// bound, and leaves the others without checkpoint headers.
 pub struct StampedByWaitLayer(bool);
 
 impl FromRequestParts<RpcService> for StampedByWaitLayer {
@@ -37,8 +39,8 @@ impl FromRequestParts<RpcService> for StampedByWaitLayer {
 
 /// Adds the chain, server and retention headers to every response, and the height, epoch and
 /// timestamps of the latest checkpoint (min(executed checkpoint, live indexes)) to every response
-/// but those the monotonic-read wait layer stamps ([`StampedByWaitLayer`]). The wait layer stamps
-/// answers and leaves refusals and subscriptions without those headers.
+/// but those whose checkpoint headers the monotonic-read wait layer owns
+/// ([`StampedByWaitLayer`]).
 pub async fn append_info_headers(
     State(state): State<RpcService>,
     StampedByWaitLayer(stamped_by_wait_layer): StampedByWaitLayer,
