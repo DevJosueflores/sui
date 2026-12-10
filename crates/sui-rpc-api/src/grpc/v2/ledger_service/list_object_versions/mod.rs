@@ -134,10 +134,7 @@ pub(super) async fn list_object_versions(
         .map(|metrics| metrics.stream_metrics(METHOD, RESOLUTION));
     // A request the wait layer admitted lists nothing newer than the height it was admitted at,
     // and its items share one set of Display reads at that height.
-    let display_reads = Arc::new(match &admitted {
-        Some(admitted) => DisplayReads::at_checkpoint(admitted.response.admitted()),
-        None => DisplayReads::latest(),
-    });
+    let display_reads = Arc::new(DisplayReads::for_response(admitted.as_ref()));
     // Planning runs on a blocking thread; dropping the request cancels it.
     let listing = resolve_before_stream(chunk_metrics.clone(), {
         let service = service.clone();

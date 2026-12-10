@@ -686,10 +686,10 @@ impl From<TransactionNotFoundError> for crate::RpcError {
 /// - [`Self::latest`] reads each object's newest version each time a render needs it. A response
 ///   that reads live state is stamped with the execution watermark, read after it, which covers
 ///   them.
-/// - [`Self::at_checkpoint`] and [`Self::for_response`] pin the reads to a checkpoint: the one an
-///   opted-in response is stamped with, so the stamp covers its Display too. The newest version
-///   is used when the transaction that wrote it is in a checkpoint at or below it; otherwise the
-///   object's version comes from the rpc indexes, as `at_checkpoint` reads do. If the indexes
+/// - [`Self::for_response`] pins the reads to a checkpoint: the one an opted-in response is
+///   stamped with, so the stamp covers its Display too. The newest version is used when the
+///   transaction that wrote it is in a checkpoint at or below it; otherwise the object's version
+///   comes from the rpc indexes, as `at_checkpoint` reads do. If the indexes
 ///   have not reached the pinned checkpoint but have reached the request's floor, the version is
 ///   read at the highest checkpoint they have committed, which reflects every checkpoint up to
 ///   the floor and nothing newer than the pinned one. The objects of one response can therefore
@@ -727,12 +727,6 @@ impl DisplayReads {
         Self { pinned: None }
     }
 
-    /// Reads pinned to `checkpoint`, which the rpc indexes have committed, such as the History
-    /// height a stream was admitted at. The reads never fall back below it.
-    pub(crate) fn at_checkpoint(checkpoint: u64) -> Self {
-        Self::pinned(checkpoint, checkpoint)
-    }
-
     /// The reads of a response to a request the wait layer admitted, or did not (`None`): at
     /// the checkpoint the response is stamped with, falling back no lower than the request's
     /// floor, or the newest versions if it reads live state or is not stamped. Call it after the
@@ -764,7 +758,8 @@ impl DisplayReads {
         let Some(pinned) = &self.pinned else {
             return Ok(state.inner().get_object(&id));
         };
-        if let Some(read) = pinned.cache.lock().unwrap().reads.get(&id) {
+        let mut cache = pinned.cache.lock().unwrap();
+        if let Some(read) = cache.reads.get(&id) {
             return read.clone();
         }
         let checkpoint = pinned.checkpoint;
@@ -777,12 +772,6 @@ impl DisplayReads {
                 Ok(None) => 0,
                 Err(error) => error.len(),
             };
-        let mut cache = pinned.cache.lock().unwrap();
-        // A concurrent render may have cached `id` since the lookup above; its read is the one
-        // every other render of this response has seen.
-        if let Some(cached) = cache.reads.get(&id) {
-            return cached.clone();
-        }
         if cache.bytes + size <= DISPLAY_READS_CACHE_BYTES {
             cache.bytes += size;
             cache.reads.insert(id, read.clone());
@@ -1120,10 +1109,10 @@ pub(crate) mod tests {
         let id = mutated_in_1.id();
         let state = StateReader::new(Arc::new(store));
 
-        let at_1 = DisplayReads::at_checkpoint(1).object(&state, id).unwrap();
+        let at_1 = DisplayReads::pinned(1, 1).object(&state, id).unwrap();
         assert_eq!(at_1.unwrap().version(), mutated_in_1.version());
 
-        let at_0 = DisplayReads::at_checkpoint(0);
+        let at_0 = DisplayReads::pinned(0, 0);
         let error = at_0.object(&state, id).unwrap_err();
         assert!(error.contains("as of checkpoint 0"), "{error}");
         // Read again, the same answer.
@@ -1155,12 +1144,12 @@ pub(crate) mod tests {
         let never_existed = ObjectID::from_single_byte(0xEE);
 
         assert_eq!(
-            DisplayReads::at_checkpoint(4)
+            DisplayReads::pinned(4, 4)
                 .object(&state, never_existed)
                 .unwrap(),
             None
         );
-        let error = DisplayReads::at_checkpoint(3)
+        let error = DisplayReads::pinned(3, 3)
             .object(&state, never_existed)
             .unwrap_err();
         assert!(error.contains("as of checkpoint 3"), "{error}");
@@ -1253,7 +1242,7 @@ pub(crate) mod tests {
         let mutated_in_1 = newest.clone();
         let id = mutated_in_1.id();
         let state = StateReader::new(Arc::new(store));
-        let at_1 = DisplayReads::at_checkpoint(1).object(&state, id).unwrap();
+        let at_1 = DisplayReads::pinned(1, 1).object(&state, id).unwrap();
         assert_eq!(at_1.unwrap().version(), mutated_in_1.version());
 
         let version = |value| SequenceNumber::from_u64(value);

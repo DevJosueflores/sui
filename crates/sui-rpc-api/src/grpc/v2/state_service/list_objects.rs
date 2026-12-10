@@ -145,25 +145,19 @@ pub(super) async fn list_objects(
             )
         }
     };
-    let (initial_state, display_reads) = match &admitted {
+    let initial_state = match &admitted {
         Some(admitted) => {
             let pinned = resolve_state_read(reader.as_ref(), Some(pin), Some(admitted), true)?
                 .expect("a read with a pin resolves a snapshot");
-            (
-                ObjectsScanState::Continue {
-                    pinned: Arc::new(pinned),
-                    bounds,
-                },
-                // Every item of the stream renders its Display at the stamp.
-                DisplayReads::for_response(Some(admitted)),
-            )
+            ObjectsScanState::Continue {
+                pinned: Arc::new(pinned),
+                bounds,
+            }
         }
-        None => (
-            ObjectsScanState::Init { pin, bounds },
-            DisplayReads::latest(),
-        ),
+        None => ObjectsScanState::Init { pin, bounds },
     };
-    let display_reads = Arc::new(display_reads);
+    // Every item of the stream renders its Display at the stamp.
+    let display_reads = Arc::new(DisplayReads::for_response(admitted.as_ref()));
     let stream = async_stream::try_stream! {
         let mut scan = ChunkedScan::new(initial_state, limit, CHUNK_SIZE, 0, move |state, args| {
             let service = service.clone();
