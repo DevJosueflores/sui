@@ -1340,6 +1340,30 @@ pub(crate) mod tests {
         (dir, db, StateReader::new(Arc::new(store)))
     }
 
+    /// A [`StateReader`] over a fresh rpc-store whose pruning has made `lowest_available` its
+    /// lowest available checkpoint, for checkpoint data and object versions alike.
+    pub(crate) fn pruned_rpc_store_state_reader(
+        lowest_available: u64,
+    ) -> (tempfile::TempDir, sui_consistent_store::Db, StateReader) {
+        use sui_rpc_store::schema::pruning_watermark;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, schema) = sui_consistent_store::Db::open::<sui_rpc_store::RpcStoreSchema>(
+            dir.path(),
+            sui_consistent_store::DbOptions::default(),
+        )
+        .unwrap();
+        let (key, value) = pruning_watermark::store(&pruning_watermark::Watermarks {
+            tx_seq_lo: 0,
+            checkpoint_lo: lowest_available,
+        });
+        let mut batch = db.batch();
+        batch.put(&schema.pruning_watermark, &key, &value).unwrap();
+        batch.commit().unwrap();
+        let store = sui_rpc_store::RpcStoreReader::new(db.clone(), Arc::new(schema));
+        (dir, db, StateReader::new(Arc::new(store)))
+    }
+
     /// Commits `checkpoint` as the watermark of every pipeline the store registers.
     pub(crate) fn commit_every_pipeline(db: &sui_consistent_store::Db, checkpoint: u64) {
         let framework = sui_consistent_store::FrameworkSchema::new(db.clone());
