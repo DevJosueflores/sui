@@ -54,10 +54,10 @@ const RESOLUTION: &str = "all";
 /// Serve `ListObjectVersions` from this node's object store, within its retention window. Every
 /// listing is bounded by a checkpoint the rpc indexes have committed: `end_checkpoint - 1`, or the
 /// highest indexed checkpoint when `end_checkpoint` is unset or above it (see
-/// [`ObjectVersionsQuery::checkpoint_window`]). For a request the wait layer admitted on a node
-/// that keeps every object version, the highest indexed checkpoint is at most the height the
-/// request was admitted at (see [`listing_upper_bound`]); on a node that prunes them, the answer
-/// is stamped with the highest indexed checkpoint. Either way the listing holds nothing newer
+/// [`ObjectVersionsQuery::checkpoint_window`]). For a request the wait layer admitted, the
+/// highest indexed checkpoint is at most the height the request was admitted at, unless the
+/// listing has a floor checkpoint, in which case the answer is stamped with the highest indexed
+/// checkpoint (see [`listing_upper_bound`]). Either way the listing holds nothing newer
 /// than its stamp. The object's versions at the end of that checkpoint and of the one before
 /// `start_checkpoint`, the request's
 /// version range, and its cursors fold into one inclusive version range (see
@@ -142,7 +142,8 @@ pub(super) async fn list_object_versions(
     })
     .await?;
     // A request the wait layer admitted lists nothing newer than its stamp, which planning can
-    // raise to the listing floor, and its items share one set of Display reads at the stamp.
+    // raise to the highest indexed checkpoint, and its items share one set of Display reads at
+    // the stamp.
     let display_reads = Arc::new(DisplayReads::for_response(admitted.as_ref()));
     // Tests pause here to prune between planning a listing and reading its first chunk.
     sui_macros::fail_point_async!("list-object-versions-after-plan");
@@ -409,12 +410,12 @@ impl Listing {
 
 /// The upper bound of a listing that has the floor checkpoint of [`read_floor`]: for a request the
 /// wait layer admitted, at most the height it was admitted at (as
-/// [`crate::ledger_history::query_options::request_upper_bound`] bounds other reads), on a node
-/// that keeps every object version. On a node that prunes them, pruning can raise that floor
-/// above the admitted height at any time, also while the listing is planned, and the node then no
-/// longer holds the object's history as of that height. Such a listing is bounded by the
-/// checkpoint every rpc index has committed, as a request without the header is, and its answer
-/// is stamped with that checkpoint, which is at or above the admitted height.
+/// [`crate::ledger_history::query_options::request_upper_bound`] bounds other reads), while the
+/// listing has no floor checkpoint (nothing it reads is pruned). Otherwise pruning can raise
+/// that floor above the admitted height at any time, also while the listing is planned, and the
+/// node then no longer holds the object's history as of that height. Such a listing is bounded
+/// by the checkpoint every rpc index has committed, as a request without the header is, and its
+/// answer is stamped with that checkpoint, which is at or above the admitted height.
 fn listing_upper_bound(
     reader: &StateReader,
     admitted: Option<&AdmittedFloor>,
