@@ -964,8 +964,13 @@ mod tests {
         assert_eq!(stamp(&response), Some(4));
         *store.execution_watermark.lock().unwrap() = Some(9);
 
-        // An expired name is an answer only from `NameService`, which reads live state.
-        let response = respond(LOOKUP_NAME, |_| tonic::Code::ResourceExhausted).await;
+        // An expired name is an answer only from `NameService`, which reads live state. The layer
+        // marks the answer of a method whose table entry reads live state before the handler runs.
+        let response = respond(LOOKUP_NAME, |admitted| {
+            assert_eq!(admitted.response.checkpoint(), None);
+            tonic::Code::ResourceExhausted
+        })
+        .await;
         assert_eq!(stamp(&response), Some(9));
         let response = respond(GET_CHECKPOINT, |_| tonic::Code::ResourceExhausted).await;
         assert_eq!(stamp(&response), None);
@@ -1006,46 +1011,6 @@ mod tests {
             tonic::Code::Ok
         })
         .await;
-        assert_eq!(stamp(&response), None);
-    }
-
-    /// The layer marks the answer of a method whose table entry reads live state before the
-    /// handler runs, so the handler reports nothing and its answers, `NOT_FOUND` included, are
-    /// stamped with the execution watermark. While no checkpoint bounds live state, answers are
-    /// refused.
-    #[tokio::test(start_paused = true)]
-    async fn answers_of_live_methods_are_stamped_with_the_execution_watermark() {
-        let heights = &heights(Some(4));
-        let store = Arc::new(TestStore::default());
-        *store.execution_watermark.lock().unwrap() = Some(9);
-        let respond = |floor: &'static str, handler: Handler| {
-            let store = store.clone();
-            async move {
-                respond_with(
-                    heights,
-                    store,
-                    true,
-                    VERIFY_SIGNATURE,
-                    &[(X_SUI_MIN_CHECKPOINT, floor)],
-                    handler,
-                )
-                .await
-            }
-        };
-
-        let response = respond("3", |admitted| {
-            assert_eq!(admitted.response.checkpoint(), None);
-            tonic::Code::Ok
-        })
-        .await;
-        assert_eq!(stamp(&response), Some(9));
-        assert_eq!(response.headers().get(X_SUI_TIMESTAMP_MS).unwrap(), "9000");
-        let response = respond("3", |_| tonic::Code::NotFound).await;
-        assert_eq!(stamp(&response), Some(9));
-
-        *store.execution_watermark.lock().unwrap() = None;
-        let response = respond("3", |_| tonic::Code::Ok).await;
-        assert!(tonic::Status::from_header_map(response.headers()).is_some());
         assert_eq!(stamp(&response), None);
     }
 

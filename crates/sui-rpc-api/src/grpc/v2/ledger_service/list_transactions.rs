@@ -129,21 +129,18 @@ pub(crate) async fn list_transactions(
     // the height it was admitted at: every refusal precedes the stream, and the listing holds
     // nothing newer than its stamp. Its items share one set of Display reads at that height. Any
     // other request resolves its scan in its first chunk, against the live indexed tip.
-    let (initial_state, display_reads) = match admitted {
-        None => (
-            TransactionScanState::Init {
-                start_checkpoint,
-                end_checkpoint,
-                positions,
-                filter_query,
-            },
-            DisplayReads::latest(),
-        ),
+    let display_reads = Arc::new(DisplayReads::for_response(admitted.as_ref()));
+    let initial_state = match admitted {
+        None => TransactionScanState::Init {
+            start_checkpoint,
+            end_checkpoint,
+            positions,
+            filter_query,
+        },
         Some(admitted) => {
-            let display_reads = DisplayReads::for_response(Some(&admitted));
             let service = service.clone();
             let options = options.clone();
-            let state = resolve_before_stream(request_metrics.chunk_metrics(), move |_| {
+            resolve_before_stream(request_metrics.chunk_metrics(), move |_| {
                 let checkpoint_hi_exclusive =
                     admitted_checkpoint_hi_exclusive(&service, &admitted)?;
                 resolve_transaction_scan(
@@ -156,11 +153,9 @@ pub(crate) async fn list_transactions(
                     &options,
                 )
             })
-            .await?;
-            (state, display_reads)
+            .await?
         }
     };
-    let display_reads = Arc::new(display_reads);
 
     let chunk_metrics = request_metrics.chunk_metrics();
     Ok(async_stream::try_stream! {
