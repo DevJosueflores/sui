@@ -698,10 +698,13 @@ impl From<TransactionNotFoundError> for crate::RpcError {
 ///   the floor and nothing newer than the pinned one. The objects of one response can therefore
 ///   be read at different checkpoints between the floor and the pinned checkpoint. Pinned reads
 ///   read each object once per response while the reads fit in [`DISPLAY_READS_CACHE_BYTES`], so
-///   every render in it sees the same version. An object the node cannot read at the checkpoint
-///   (no rpc indexes, no object version history, the indexes below the floor, or the version
-///   pruned) fails the render that needs it, which carries the reason in its `errors`, and not
-///   the request.
+///   every render in it sees the same version. On a node that has pruned object history below
+///   the pinned checkpoint (the version is below the pruning floor, or the node keeps only each
+///   object's newest entry), an object it cannot read as of that checkpoint is read at its newest
+///   version instead, so a pruning node renders such Display at its newest version rather than
+///   as of the stamp. An object the node cannot read for another reason (no rpc indexes, or the
+///   indexes below the floor) fails the render that needs it, which carries the reason in its
+///   `errors`, and not the request.
 #[derive(Debug)]
 pub(crate) struct DisplayReads {
     /// `None` for [`Self::latest`].
@@ -766,9 +769,19 @@ impl DisplayReads {
             return read.clone();
         }
         let checkpoint = pinned.checkpoint;
-        let read = object_at_checkpoint(state, id, checkpoint, pinned.floor).map_err(|e| {
-            format!("object {id} cannot be read as of checkpoint {checkpoint} on this node: {e}")
-        });
+        let read = match object_at_checkpoint(state, id, checkpoint, pinned.floor) {
+            Err(error)
+                if error.has_reason(ErrorReason::BelowEarliestAvailable)
+                    || error.has_reason(ErrorReason::VersionNotRetained) =>
+            {
+                Ok(state.inner().get_object(&id))
+            }
+            read => read.map_err(|e| {
+                format!(
+                    "object {id} cannot be read as of checkpoint {checkpoint} on this node: {e}"
+                )
+            }),
+        };
         let size = DISPLAY_READ_ENTRY_BYTES
             + match &read {
                 Ok(Some(object)) => object.object_size_for_gas_metering(),
@@ -1157,10 +1170,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// An object with no version at all reads as absent only at a checkpoint whose object state
-    /// is intact: below it, its removal may have been pruned.
+    /// An object with no version at all reads as absent: at a checkpoint whose object state is
+    /// intact, it does not exist there; below it, its removal may have been pruned, and the read
+    /// falls back to the newest version, which does not exist either.
     #[test]
-    fn display_reads_of_an_object_with_no_version_check_the_pruning_floor() {
+    fn display_reads_of_an_object_with_no_version_read_as_absent() {
         use crate::ledger_history::query_options::assert_below_serving_floor_error;
 
         let store = crate::stub_store::StubStore {
@@ -1170,16 +1184,14 @@ pub(crate) mod tests {
         let state = StateReader::new(Arc::new(store));
         let never_existed = ObjectID::from_single_byte(0xEE);
 
-        assert_eq!(
-            DisplayReads::pinned(4, 4)
-                .object(&state, never_existed)
-                .unwrap(),
-            None
-        );
-        let error = DisplayReads::pinned(3, 3)
-            .object(&state, never_existed)
-            .unwrap_err();
-        assert!(error.contains("as of checkpoint 3"), "{error}");
+        for checkpoint in [3, 4] {
+            assert_eq!(
+                DisplayReads::pinned(checkpoint, checkpoint)
+                    .object(&state, never_existed)
+                    .unwrap(),
+                None
+            );
+        }
         assert_below_serving_floor_error(
             object_at_checkpoint(&state, never_existed, 3, 3).unwrap_err(),
             4,
@@ -1245,6 +1257,64 @@ pub(crate) mod tests {
                 .value(),
             1
         );
+    }
+
+    /// When pruning has passed the pinned checkpoint, an object whose version there can no
+    /// longer be confirmed is read at its newest version, the same one for every render of the
+    /// response.
+    #[test]
+    fn display_reads_below_the_pruning_floor_use_the_newest_version() {
+        use sui_rpc_store::schema::{object_version_by_checkpoint, objects, pruning_watermark};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, schema) = sui_consistent_store::Db::open::<sui_rpc_store::RpcStoreSchema>(
+            dir.path(),
+            sui_consistent_store::DbOptions::default(),
+        )
+        .unwrap();
+        let id = ObjectID::from_single_byte(0x42);
+        let version = |version| {
+            sui_types::object::Object::with_id_owner_version_for_testing(
+                id,
+                SequenceNumber::from_u64(version),
+                sui_types::object::Owner::Immutable,
+            )
+        };
+        // Version 1 written in checkpoint 3, version 2 in checkpoint 8; object state is intact
+        // from checkpoint 8 on.
+        let mut batch = db.batch();
+        for (checkpoint, object) in [(3, version(1)), (8, version(2))] {
+            let key = objects::Key {
+                id,
+                version: object.version(),
+            };
+            batch
+                .put(&schema.objects, &key, &objects::store(&object))
+                .unwrap();
+            let (key, value) =
+                object_version_by_checkpoint::store(id, checkpoint, object.version());
+            batch
+                .put(&schema.object_version_by_checkpoint, &key, &value)
+                .unwrap();
+        }
+        let (key, value) = pruning_watermark::store(&pruning_watermark::Watermarks {
+            tx_seq_lo: 0,
+            checkpoint_lo: 9,
+        });
+        batch.put(&schema.pruning_watermark, &key, &value).unwrap();
+        batch.commit().unwrap();
+        commit_every_pipeline(&db, 10);
+        let state = StateReader::new(Arc::new(sui_rpc_store::RpcStoreReader::new(
+            db.clone(),
+            Arc::new(schema),
+        )));
+
+        object_at_checkpoint(&state, id, 7, 7).unwrap_err();
+        let reads = DisplayReads::pinned(7, 7);
+        for _ in 0..2 {
+            let read = reads.object(&state, id).unwrap().unwrap();
+            assert_eq!(read.version().value(), 2);
+        }
     }
 
     /// On a node without object version history, a Display read pinned to a checkpoint is
