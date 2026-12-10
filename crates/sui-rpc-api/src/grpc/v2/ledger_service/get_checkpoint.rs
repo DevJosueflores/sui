@@ -103,9 +103,9 @@ pub(crate) fn read_stored_checkpoint(
 ///
 /// A checkpoint above [`latest_visible_checkpoint`] is `NotFound`: above the admitted height for
 /// a request the wait layer admitted (`admitted`), otherwise above the node's latest executed
-/// checkpoint, even when the node stores it. A lookup by digest of such a checkpoint answers
-/// exactly as one for a digest the node does not store, so the answer names no sequence number
-/// above the latest checkpoint.
+/// checkpoint, even when the node stores it. For an admitted request, a lookup by digest of such
+/// a checkpoint answers exactly as one for a digest the node does not store, so the answer names
+/// no sequence number above the admitted height.
 fn read_checkpoint(
     service: &RpcService,
     checkpoint_id: Option<CheckpointId>,
@@ -150,7 +150,7 @@ fn read_checkpoint(
         Err(error) => return (Some(sequence_number), Err(error)),
     };
     if sequence_number > latest_checkpoint {
-        return match requested_digest {
+        return match requested_digest.filter(|_| admitted.is_some()) {
             Some(digest) => (None, Err(CheckpointNotFoundError::digest(digest).into())),
             None => (
                 Some(sequence_number),
@@ -455,7 +455,8 @@ mod tests {
     }
 
     /// A request without the header reads the latest executed checkpoint as the latest one, and a
-    /// stored checkpoint above it as `NotFound`, by sequence number and by digest.
+    /// stored checkpoint above it as `NotFound` naming its sequence number, by sequence number and
+    /// by digest.
     #[test]
     fn request_without_the_header_does_not_read_a_stored_checkpoint_above_the_latest() {
         let checkpoints = StubStore::two_checkpoints();
@@ -468,12 +469,14 @@ mod tests {
 
         let latest = get_checkpoint(&service, GetCheckpointRequest::default(), None).unwrap();
         assert_eq!(latest.checkpoint.unwrap().sequence_number, Some(0));
+        let not_found =
+            RpcError::from(CheckpointNotFoundError::sequence_number(1)).into_status_proto();
         for checkpoint_id in [
             CheckpointId::SequenceNumber(1),
             CheckpointId::Digest(digest),
         ] {
             let error = get_checkpoint(&service, request(checkpoint_id), None).unwrap_err();
-            assert_eq!(code(error), tonic::Code::NotFound as i32);
+            assert_eq!(error.into_status_proto(), not_found);
         }
     }
 
