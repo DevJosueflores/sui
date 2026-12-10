@@ -4510,9 +4510,13 @@ mod tests {
 
         let below_indexes = request_upper_bound(&reader, Some(&admitted_at(12))).unwrap();
         assert_eq!(below_indexes.highest_indexed(), 10);
-        request_upper_bound(&reader, None)
-            .unwrap()
-            .check(10)
-            .unwrap();
+        let without_header = request_upper_bound(&reader, None).unwrap();
+        without_header.check(10).unwrap();
+        assert_above_latest_available_error(
+            without_header.check(11).unwrap_err(),
+            "at_checkpoint",
+            11,
+            11,
+        );
     }
 }

@@ -963,9 +963,9 @@ mod tests {
     }
 
     /// While the indexes have committed checkpoint 10, a listing admitted at height 3 that starts
-    /// at checkpoint 4 ends at once with `LEDGER_TIP` and keeps the admitted stamp, and a
-    /// descending one from checkpoint 5 is refused before the stream exists. Without the header,
-    /// the descending listing is served.
+    /// at checkpoint 4 ends at once with `LEDGER_TIP`, its cursor at checkpoint 4, and keeps the
+    /// admitted stamp, and a descending one from checkpoint 5 is refused before the stream
+    /// exists. Without the header, the descending listing is served.
     #[tokio::test]
     async fn admitted_listing_ends_at_the_admitted_height() {
         use futures::TryStreamExt;
@@ -998,6 +998,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(end(&frames), Some(QueryEndReason::LedgerTip));
+        let end_position = frames.last().unwrap().watermark.as_ref().unwrap();
+        assert_eq!(
+            end_position.cursor_position.as_ref().unwrap().checkpoint,
+            Some(4)
+        );
         assert_eq!(admitted.response.checkpoint(), Some(3));
 
         let refused = list_events(service.clone(), request(5, false), Some(admitted_at(3))).await;

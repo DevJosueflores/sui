@@ -2507,6 +2507,28 @@ mod store_tests {
             .collect()
     }
 
+    /// An opted-in listing that pages by page token loads the package from live state, as
+    /// servers that predate cursor paging do, so its answer reads live state. One in cursor mode
+    /// keeps the admitted stamp. Both list only the versions published by the admitted height.
+    #[test]
+    fn opted_in_page_token_listing_reads_live_state() {
+        use crate::ledger_history::query_options::admitted_at;
+
+        let store = Store::with_system_package();
+        let service = RpcService::new(Arc::new(store.reader()));
+        let mut by_token = ListPackageVersionsRequest::default();
+        by_token.package_id = Some(system().to_string());
+        let mut by_cursor = by_token.clone();
+        by_cursor.start_version = Some(1);
+        for (request, stamp) in [(by_token, None), (by_cursor, Some(5))] {
+            let admitted = admitted_at(5);
+            let response =
+                list_package_versions(&service, request, Some(admitted.clone())).unwrap();
+            assert_eq!(listed(&response), vec![1, 2]);
+            assert_eq!(admitted.response.checkpoint(), stamp);
+        }
+    }
+
     /// Assert that `error` is `INVALID_ARGUMENT`.
     fn assert_invalid_argument(error: RpcError) {
         let status = error.into_status_proto();

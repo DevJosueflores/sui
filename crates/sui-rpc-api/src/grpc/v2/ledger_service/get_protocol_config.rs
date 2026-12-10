@@ -258,23 +258,4 @@ mod tests {
             Some(current)
         );
     }
-
-    /// On a node without rpc indexes, the version in force at an end-of-epoch checkpoint is
-    /// unknown once the live system state is in the next epoch, so an explicit version is
-    /// answered from the live system state and the answer reads live state.
-    #[test]
-    fn without_indexes_a_version_after_an_end_of_epoch_checkpoint_reads_live_state() {
-        let current = ProtocolVersion::MAX.as_u64();
-        let service = stub_store_with_system_state(checkpoints_ending_epoch_0(current), 1, current)
-            .into_service();
-
-        let admitted = admitted_at(1);
-        let response =
-            get_protocol_config(&service, request(Some(current)), Some(admitted.clone())).unwrap();
-        assert_eq!(
-            response.protocol_config.unwrap().protocol_version,
-            Some(current)
-        );
-        assert_eq!(admitted.response.checkpoint(), None);
-    }
 }

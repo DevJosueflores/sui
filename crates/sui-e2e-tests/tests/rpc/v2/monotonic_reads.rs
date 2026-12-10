@@ -296,6 +296,9 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
     let (_cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
         monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
+        // The Tip height a listing's floor comes from can run ahead of the history indexes by
+        // more than the default lag while they catch up.
+        monotonic_read_max_lag_checkpoints: Some(10),
         ..Default::default()
     })
     .await;
