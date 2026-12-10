@@ -102,8 +102,8 @@ pub(crate) fn read_stored_checkpoint(
 /// with no sequence number.
 ///
 /// A checkpoint above [`latest_visible_checkpoint`] is `NotFound`: above the admitted height for
-/// a request the wait layer admitted (`admitted`), otherwise above the node's latest executed
-/// checkpoint, even when the node stores it. For an admitted request, a lookup by digest of such
+/// a request the wait layer admitted (`admitted`), otherwise above the node's latest checkpoint,
+/// even when the node stores it. For an admitted request, a lookup by digest of such
 /// a checkpoint answers exactly as one for a digest the node does not store, so the answer names
 /// no sequence number above the admitted height.
 fn read_checkpoint(

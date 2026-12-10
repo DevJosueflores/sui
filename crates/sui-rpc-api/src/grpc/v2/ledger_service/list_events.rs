@@ -119,9 +119,9 @@ pub(crate) async fn list_events(
         .transpose()?;
 
     // A request the wait layer admitted resolves its scan before the stream is returned, against
-    // the height it was admitted at: every refusal precedes the stream, and the listing holds
-    // nothing newer than its stamp. Any other request resolves its scan in its first chunk,
-    // against the live indexed tip.
+    // the height it was admitted at: the refusals of its range precede the stream, and the
+    // listing holds nothing newer than its stamp. Any other request resolves its scan in its
+    // first chunk, against the live indexed tip.
     let unfiltered_row_scan_budget = endpoint.max_limit_items as usize;
     let initial_state = match admitted {
         None => EventScanState::Init {

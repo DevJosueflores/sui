@@ -371,6 +371,11 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
         .unwrap_err();
     assert_eq!(stamp(status.metadata()), None);
     assert_eq!(status.metadata().get("x-sui-epoch"), None);
+
+    // A request without the header keeps the informational checkpoint headers.
+    let response = client.get_checkpoint(latest_checkpoint()).await.unwrap();
+    assert!(stamp(response.metadata()).is_some());
+    assert!(response.metadata().get("x-sui-epoch").is_some());
 }
 
 /// A latest object read reads live state, so it is stamped with the execution watermark, read

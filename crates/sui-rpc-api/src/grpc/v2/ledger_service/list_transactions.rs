@@ -126,9 +126,10 @@ pub(crate) async fn list_transactions(
         .transpose()?;
 
     // A request the wait layer admitted resolves its scan before the stream is returned, against
-    // the height it was admitted at: every refusal precedes the stream, and the listing holds
-    // nothing newer than its stamp. Its items share one set of Display reads at that height. Any
-    // other request resolves its scan in its first chunk, against the live indexed tip.
+    // the height it was admitted at: the refusals of its range precede the stream, and the
+    // listing holds nothing newer than its stamp. Its items share one set of Display reads at
+    // that height. Any other request resolves its scan in its first chunk, against the live
+    // indexed tip.
     let display_reads = Arc::new(DisplayReads::for_response(admitted.as_ref()));
     let initial_state = match admitted {
         None => TransactionScanState::Init {

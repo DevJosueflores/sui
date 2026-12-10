@@ -21,8 +21,8 @@
 //!   with `x-sui-checkpoint-height` and the epoch and timestamps of that checkpoint. An answer
 //!   that read live state at an epoch's last checkpoint is stamped with the next epoch's first
 //!   checkpoint. On a node where no checkpoint bounds live state, an answer that read live state
-//!   is refused, or sent unstamped to a request that accepts executed finality. Subscriptions
-//!   are never stamped.
+//!   is refused, or sent unstamped to a request that accepts executed finality;
+//!   `SimulateTransaction` is always sent unstamped there. Subscriptions are never stamped.
 
 mod heights;
 mod layer;

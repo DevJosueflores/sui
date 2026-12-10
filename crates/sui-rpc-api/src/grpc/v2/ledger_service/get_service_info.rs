@@ -9,8 +9,8 @@ use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
 use sui_rpc::proto::timestamp_ms_to_proto;
 use sui_sdk_types::Digest;
 
-/// The latest checkpoint, and its epoch and timestamp, is the node's latest executed checkpoint,
-/// or the height the wait layer admitted the request at, if it did.
+/// The latest checkpoint, and its epoch and timestamp, is the node's latest checkpoint
+/// (`get_latest_checkpoint`), or the height the wait layer admitted the request at, if it did.
 #[tracing::instrument(skip(service))]
 pub fn get_service_info(
     service: &RpcService,

@@ -46,7 +46,8 @@ pub(super) fn admitted_checkpoint_hi_exclusive(
 }
 
 /// The highest checkpoint a point read answers from: the height the wait layer admitted the
-/// request at, if it did, and otherwise the node's latest executed checkpoint. A checkpoint
+/// request at, if it did, and otherwise the node's latest checkpoint (`get_latest_checkpoint`,
+/// which on a node with an rpc store is also bounded by the live indexes). A checkpoint
 /// above it, or a transaction in one, is `NotFound`. A checkpoint and its transactions, with the
 /// object versions they read and wrote, are fixed once the checkpoint is, so an answer from a
 /// checkpoint at or below the admitted height keeps the admitted stamp.
