@@ -1,7 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::ledger_read::latest_visible_checkpoint;
 use super::object_set::mask_requests_object_set;
 use super::object_set::missing_object_version_error;
 use crate::ErrorReason;
@@ -46,7 +45,7 @@ pub fn get_checkpoint(
         })?;
         FieldMaskTree::from(read_mask)
     };
-    read_visible_checkpoint(
+    read_stored_checkpoint(
         service,
         request.checkpoint_id,
         &read_mask,
@@ -56,20 +55,10 @@ pub fn get_checkpoint(
 }
 
 /// Reads and renders the checkpoint `checkpoint_id` names (the latest one if none) with the
-/// validated `read_mask`, refusing a checkpoint below the serving floor as pruned.
+/// validated `read_mask`, refusing a checkpoint below the serving floor as pruned. For a request
+/// the wait layer admitted at height H (`admitted`), the latest checkpoint is H: a request that
+/// names no checkpoint reads H, and a checkpoint above H is `NotFound`.
 pub(crate) fn read_stored_checkpoint(
-    service: &RpcService,
-    checkpoint_id: Option<CheckpointId>,
-    read_mask: &FieldMaskTree,
-) -> Result<Checkpoint, RpcError> {
-    read_visible_checkpoint(service, checkpoint_id, read_mask, None)
-}
-
-/// [`read_stored_checkpoint`] for a request the wait layer admitted at height H, if it did
-/// (`admitted`): the latest checkpoint is H, so a request that names no checkpoint reads H, and a
-/// checkpoint above H is `NotFound`, as one above the node's latest executed checkpoint is for
-/// any request.
-fn read_visible_checkpoint(
     service: &RpcService,
     checkpoint_id: Option<CheckpointId>,
     read_mask: &FieldMaskTree,
@@ -111,10 +100,9 @@ fn read_visible_checkpoint(
 /// nothing cannot tell a pruned checkpoint from one that never existed, and answers `NotFound`
 /// with no sequence number.
 ///
-/// A checkpoint above the latest one is `NotFound`: the admitted height for a request the wait
-/// layer admitted (`admitted`), otherwise the node's latest executed checkpoint. A lookup by
-/// digest of such a checkpoint answers exactly as one for a digest the node does not store, so the
-/// answer names no sequence number above the latest checkpoint.
+/// A checkpoint above the admitted height of a request the wait layer admitted (`admitted`) is
+/// `NotFound`. A lookup by digest of such a checkpoint answers exactly as one for a digest the
+/// node does not store, so the answer names no sequence number above the admitted height.
 fn read_checkpoint(
     service: &RpcService,
     checkpoint_id: Option<CheckpointId>,
@@ -154,11 +142,9 @@ fn read_checkpoint(
         },
     };
     let sequence_number = verified_summary.data().sequence_number;
-    let latest_checkpoint = match latest_visible_checkpoint(service, admitted) {
-        Ok(latest_checkpoint) => latest_checkpoint,
-        Err(error) => return (Some(sequence_number), Err(error)),
-    };
-    if sequence_number > latest_checkpoint {
+    if let Some(admitted) = admitted
+        && sequence_number > admitted.response.admitted()
+    {
         return match requested_digest {
             Some(digest) => (None, Err(CheckpointNotFoundError::digest(digest).into())),
             None => (
@@ -429,13 +415,11 @@ mod tests {
     }
 
     /// A request admitted at checkpoint 0 reads checkpoint 0 as the latest one, and checkpoint
-    /// 1, which the node stores, as `NotFound` by sequence number and by digest, keeping the
-    /// admitted stamp. A request without the header reads checkpoint 1 as the latest one.
+    /// 1, which the node stores, as `NotFound`, keeping the admitted stamp. A request without the
+    /// header reads checkpoint 1 as the latest one.
     #[test]
     fn checkpoint_above_the_admitted_height_is_not_found() {
-        let checkpoints = StubStore::two_checkpoints();
-        let digest = checkpoints[1].summary.digest().to_string();
-        let service = StubStore::with_checkpoints(checkpoints).into_service();
+        let service = StubStore::with_checkpoints(StubStore::two_checkpoints()).into_service();
         let admitted = admitted_at(0);
         let latest = |admitted| {
             get_checkpoint(&service, GetCheckpointRequest::default(), admitted)
@@ -446,14 +430,13 @@ mod tests {
         };
 
         assert_eq!(latest(Some(admitted.clone())), Some(0));
-        for checkpoint_id in [
-            CheckpointId::SequenceNumber(1),
-            CheckpointId::Digest(digest),
-        ] {
-            let error = get_checkpoint(&service, request(checkpoint_id), Some(admitted.clone()))
-                .unwrap_err();
-            assert_eq!(code(error), tonic::Code::NotFound as i32);
-        }
+        let error = get_checkpoint(
+            &service,
+            request(CheckpointId::SequenceNumber(1)),
+            Some(admitted.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(code(error), tonic::Code::NotFound as i32);
         let served = get_checkpoint(
             &service,
             request(CheckpointId::SequenceNumber(0)),
@@ -464,6 +447,29 @@ mod tests {
         assert_eq!(admitted.response.checkpoint(), Some(0));
 
         assert_eq!(latest(None), Some(1));
+    }
+
+    /// A request without the header reads a stored checkpoint above the latest executed one, by
+    /// sequence number and by digest, as the node serves every checkpoint it stores.
+    #[test]
+    fn request_without_the_header_reads_a_stored_checkpoint_above_the_latest() {
+        let checkpoints = StubStore::two_checkpoints();
+        let digest = checkpoints[1].summary.digest().to_string();
+        let service = StubStore {
+            latest_checkpoint: Some(0),
+            ..StubStore::with_checkpoints(checkpoints)
+        }
+        .into_service();
+
+        let latest = get_checkpoint(&service, GetCheckpointRequest::default(), None).unwrap();
+        assert_eq!(latest.checkpoint.unwrap().sequence_number, Some(0));
+        for checkpoint_id in [
+            CheckpointId::SequenceNumber(1),
+            CheckpointId::Digest(digest),
+        ] {
+            let served = get_checkpoint(&service, request(checkpoint_id), None).unwrap();
+            assert_eq!(served.checkpoint.unwrap().sequence_number, Some(1));
+        }
     }
 
     /// A request admitted at checkpoint 0 that looks up stored checkpoint 1 by digest gets the

@@ -870,6 +870,7 @@ fn render_checkpoint_seq(
         service,
         Some(CheckpointId::SequenceNumber(cp_seq)),
         read_mask,
+        None,
     )?;
     let watermark = item_watermark(
         Position::Checkpoints { checkpoint: cp_seq },
