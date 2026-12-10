@@ -54,11 +54,12 @@ const RESOLUTION: &str = "all";
 /// Serve `ListObjectVersions` from this node's object store, within its retention window. Every
 /// listing is bounded by a checkpoint the rpc indexes have committed: `end_checkpoint - 1`, or the
 /// highest indexed checkpoint when `end_checkpoint` is unset or above it (see
-/// [`ObjectVersionsQuery::checkpoint_window`]). For a request the wait layer admitted, the highest
-/// indexed checkpoint is at most the height the request was admitted at, unless pruning has
-/// passed that height (see [`listing_upper_bound`]), so the listing holds nothing newer than its
-/// stamp. The object's
-/// versions at the end of that checkpoint and of the one before `start_checkpoint`, the request's
+/// [`ObjectVersionsQuery::checkpoint_window`]). For a request the wait layer admitted on a node
+/// that keeps every object version, the highest indexed checkpoint is at most the height the
+/// request was admitted at (see [`listing_upper_bound`]); on a node that prunes them, the answer
+/// is stamped with the highest indexed checkpoint. Either way the listing holds nothing newer
+/// than its stamp. The object's versions at the end of that checkpoint and of the one before
+/// `start_checkpoint`, the request's
 /// version range, and its cursors fold into one inclusive version range (see
 /// [`ObjectVersionsQuery::plan`]): the listing covers the history written in the checkpoint
 /// range. Its items, live versions and the tombstones at which the object was deleted or wrapped,
@@ -408,11 +409,12 @@ impl Listing {
 
 /// The upper bound of a listing that has the floor checkpoint of [`read_floor`]: for a request the
 /// wait layer admitted, at most the height it was admitted at (as
-/// [`crate::ledger_history::query_options::request_upper_bound`] bounds other reads). Object
-/// pruning can raise that floor above the height the wait layer admitted a request at. The node
-/// then no longer holds the object's history as of the admitted height, so the listing is
-/// bounded by the checkpoint every rpc index has committed, as a request without the header is,
-/// and its answer is stamped with that checkpoint, which is above the client's floor.
+/// [`crate::ledger_history::query_options::request_upper_bound`] bounds other reads), on a node
+/// that keeps every object version. On a node that prunes them, pruning can raise that floor
+/// above the admitted height at any time, also while the listing is planned, and the node then no
+/// longer holds the object's history as of that height. Such a listing is bounded by the
+/// checkpoint every rpc index has committed, as a request without the header is, and its answer
+/// is stamped with that checkpoint, which is at or above the admitted height.
 fn listing_upper_bound(
     reader: &StateReader,
     admitted: Option<&AdmittedFloor>,
@@ -428,7 +430,7 @@ fn listing_upper_bound(
     }
     if read_floor(reader, lists_transactions)?
         .floor_checkpoint
-        .is_some_and(|floor_checkpoint| floor_checkpoint > admitted_height)
+        .is_some()
     {
         admitted.response.served_at(indexed.highest_indexed());
         return Ok(indexed);
@@ -855,13 +857,14 @@ mod tests {
         assert_eq!(admitted.response.checkpoint(), Some(3));
     }
 
-    /// While the indexes have committed checkpoint 10 and pruning has raised the object floor to
-    /// checkpoint 6, a listing admitted at height 3 is bounded by checkpoint 10 and stamped with
-    /// it, since the node no longer holds the object's history as of checkpoint 3. A listing
-    /// admitted at 8 keeps its bound and stamp. Without the header, the listing is bounded by
-    /// checkpoint 10.
+    /// While the indexes have committed checkpoint 10 on a node that has pruned object versions,
+    /// a listing admitted at height 3, below the floor, or at 8, above it, is bounded by checkpoint
+    /// 10 and stamped with it, since pruning can pass the admitted height while the listing is
+    /// planned. Without the header, the listing is bounded by checkpoint 10. Without pruning, a
+    /// listing admitted at 3 keeps its bound (see
+    /// `admitted_listing_end_checkpoint_is_bounded_by_the_admitted_height`).
     #[test]
-    fn admitted_listing_below_the_pruning_floor_is_bounded_by_the_indexes() {
+    fn admitted_listing_on_a_pruning_node_is_bounded_by_the_indexes() {
         use crate::ledger_history::query_options::admitted_at;
         use crate::reader::tests::{commit_every_pipeline, pruned_rpc_store_state_reader};
 
@@ -880,8 +883,8 @@ mod tests {
         assert_eq!(plan(Some(&below_floor)), 10);
         assert_eq!(below_floor.response.checkpoint(), Some(10));
         let above_floor = admitted_at(8);
-        assert_eq!(plan(Some(&above_floor)), 8);
-        assert_eq!(above_floor.response.checkpoint(), Some(8));
+        assert_eq!(plan(Some(&above_floor)), 10);
+        assert_eq!(above_floor.response.checkpoint(), Some(10));
         assert_eq!(plan(None), 10);
     }
 }

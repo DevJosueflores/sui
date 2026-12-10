@@ -13,7 +13,8 @@
 //!   admitted height.
 //! - A `StateService` read pinned to an index snapshot (`at_checkpoint`, a page token's
 //!   snapshot, or the newest snapshot) raises H to the snapshot's checkpoint
-//!   ([`ResponseHeight::served_at`]).
+//!   ([`ResponseHeight::served_at`]), and so does a `ListObjectVersions` listing on a node that
+//!   prunes object versions, to the checkpoint every rpc index has committed.
 //! - A read of live state, which cannot be bounded by a checkpoint, stamps the later of the
 //!   execution watermark, which the wait layer reads after the handler returns, and the highest
 //!   checkpoint the answer served data at ([`ResponseHeight::read_live_state`]). At an epoch's
