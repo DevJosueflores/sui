@@ -33,7 +33,6 @@ use crate::ledger_history::object_versions::ObjectVersionFrames;
 use crate::ledger_history::object_versions::ObjectVersionItem;
 use crate::ledger_history::object_versions::ObjectVersionsPlan;
 use crate::ledger_history::object_versions::ObjectVersionsQuery;
-use crate::ledger_history::query_options::request_upper_bound;
 use crate::monotonic_read::AdmittedFloor;
 use crate::reader::AtCheckpointUpperBound;
 use crate::reader::DisplayReads;
@@ -56,8 +55,9 @@ const RESOLUTION: &str = "all";
 /// listing is bounded by a checkpoint the rpc indexes have committed: `end_checkpoint - 1`, or the
 /// highest indexed checkpoint when `end_checkpoint` is unset or above it (see
 /// [`ObjectVersionsQuery::checkpoint_window`]). For a request the wait layer admitted, the highest
-/// indexed checkpoint is at most the height the request was admitted at (see
-/// [`request_upper_bound`]), so the listing holds nothing newer than its stamp. The object's
+/// indexed checkpoint is at most the height the request was admitted at, unless pruning has
+/// passed that height (see [`listing_upper_bound`]), so the listing holds nothing newer than its
+/// stamp. The object's
 /// versions at the end of that checkpoint and of the one before `start_checkpoint`, the request's
 /// version range, and its cursors fold into one inclusive version range (see
 /// [`ObjectVersionsQuery::plan`]): the listing covers the history written in the checkpoint
@@ -207,17 +207,12 @@ impl Listing {
             let plan = query.plan(&window, &upper_bound, None, None)?;
             return Ok(Self::reading_nothing(query, &plan, checkpoint));
         }
-        // Pruning can raise the floor past the listing's bound while the listing is planned. The
-        // floor checks then read the object's version at the floor against the indexes' own
-        // bound, as `Retention::read` does.
         let version_at = |checkpoint| {
-            let bound = if checkpoint <= upper_bound.highest_indexed() {
-                upper_bound
-            } else {
-                reader.at_checkpoint_upper_bound()?
-            };
-            let indexed =
-                reader.get_object_version_at_checkpoint(query.object_id, checkpoint, &bound)?;
+            let indexed = reader.get_object_version_at_checkpoint(
+                query.object_id,
+                checkpoint,
+                &upper_bound,
+            )?;
             stored_version_of_indexed(reader, query.object_id, indexed)
         };
         let floors = read_floor(reader, lists_transactions)?;
@@ -411,30 +406,34 @@ impl Listing {
     }
 }
 
-/// [`request_upper_bound`] for a listing that has the floor checkpoint of [`read_floor`]. Object
-/// pruning can raise that floor above the height the wait layer admitted a request at, up to
-/// the checkpoint every rpc index has committed. The node then no longer holds the object's
-/// history as of the admitted height, so the listing is bounded by the floor instead, and its
-/// answer is stamped with it. The floor is above the admitted height, which is at or above the
-/// client's floor.
+/// The upper bound of a listing that has the floor checkpoint of [`read_floor`]: for a request the
+/// wait layer admitted, at most the height it was admitted at (as
+/// [`crate::ledger_history::query_options::request_upper_bound`] bounds other reads). Object
+/// pruning can raise that floor above the height the wait layer admitted a request at. The node
+/// then no longer holds the object's history as of the admitted height, so the listing is
+/// bounded by the checkpoint every rpc index has committed, as a request without the header is,
+/// and its answer is stamped with that checkpoint, which is above the client's floor.
 fn listing_upper_bound(
     reader: &StateReader,
     admitted: Option<&AdmittedFloor>,
     lists_transactions: bool,
 ) -> Result<AtCheckpointUpperBound> {
-    let upper_bound = request_upper_bound(reader, admitted)?;
+    let indexed = reader.at_checkpoint_upper_bound()?;
     let Some(admitted) = admitted else {
-        return Ok(upper_bound);
+        return Ok(indexed);
     };
-    let Some(floor_checkpoint) = read_floor(reader, lists_transactions)?
+    let admitted_height = admitted.response.admitted();
+    if admitted_height >= indexed.highest_indexed() {
+        return Ok(indexed);
+    }
+    if read_floor(reader, lists_transactions)?
         .floor_checkpoint
-        .filter(|&floor_checkpoint| floor_checkpoint > upper_bound.highest_indexed())
-    else {
-        return Ok(upper_bound);
-    };
-    let bound = floor_checkpoint.min(reader.at_checkpoint_upper_bound()?.highest_indexed());
-    admitted.response.served_at(bound);
-    Ok(AtCheckpointUpperBound::new(bound))
+        .is_some_and(|floor_checkpoint| floor_checkpoint > admitted_height)
+    {
+        admitted.response.served_at(indexed.highest_indexed());
+        return Ok(indexed);
+    }
+    Ok(AtCheckpointUpperBound::new(admitted_height))
 }
 
 /// The version in the object store of the item the version index records at `indexed` (see
@@ -857,12 +856,12 @@ mod tests {
     }
 
     /// While the indexes have committed checkpoint 10 and pruning has raised the object floor to
-    /// checkpoint 6, a listing admitted at height 3 is bounded by checkpoint 6 and stamped with
+    /// checkpoint 6, a listing admitted at height 3 is bounded by checkpoint 10 and stamped with
     /// it, since the node no longer holds the object's history as of checkpoint 3. A listing
     /// admitted at 8 keeps its bound and stamp. Without the header, the listing is bounded by
     /// checkpoint 10.
     #[test]
-    fn admitted_listing_below_the_pruning_floor_is_bounded_by_the_floor() {
+    fn admitted_listing_below_the_pruning_floor_is_bounded_by_the_indexes() {
         use crate::ledger_history::query_options::admitted_at;
         use crate::reader::tests::{commit_every_pipeline, pruned_rpc_store_state_reader};
 
@@ -878,8 +877,8 @@ mod tests {
         };
 
         let below_floor = admitted_at(3);
-        assert_eq!(plan(Some(&below_floor)), 6);
-        assert_eq!(below_floor.response.checkpoint(), Some(6));
+        assert_eq!(plan(Some(&below_floor)), 10);
+        assert_eq!(below_floor.response.checkpoint(), Some(10));
         let above_floor = admitted_at(8);
         assert_eq!(plan(Some(&above_floor)), 8);
         assert_eq!(above_floor.response.checkpoint(), Some(8));
