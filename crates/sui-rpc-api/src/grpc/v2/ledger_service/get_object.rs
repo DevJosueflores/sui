@@ -315,7 +315,8 @@ fn read_objects(
 ///   ([`request_upper_bound`]), which needs the rpc indexes' history. For a request the wait
 ///   layer admitted at H, it is at most H: an `at_checkpoint` above H is refused
 ///   (`OUT_OF_RANGE`, `ABOVE_LATEST_AVAILABLE`), and a `max_version` read with `at_checkpoint`
-///   selects among the versions written up to H.
+///   selects among the versions written up to the bound
+///   ([`refuse_max_version_selected_below_floor`]).
 /// - Otherwise, a `max_version` item needs the rpc indexes' history
 ///   (`StateReader::require_rpc_index_history`): on a pruned node its read checks the version
 ///   it finds against them.
@@ -330,12 +331,44 @@ fn load_at_checkpoint_upper_bound(
         requests.iter().any(|(_, selector)| predicate(selector))
     };
     if any(|selector| selector.at_checkpoint().is_some()) {
-        return request_upper_bound(&service.reader, admitted).map(Some);
+        let upper_bound = request_upper_bound(&service.reader, admitted)?;
+        if let Some(admitted) = admitted {
+            refuse_max_version_selected_below_floor(requests, &upper_bound, admitted.floor)?;
+        }
+        return Ok(Some(upper_bound));
     }
     if any(|selector| matches!(selector, ObjectSelector::MaxVersion { .. })) {
         service.reader.require_rpc_index_history()?;
     }
     Ok(None)
+}
+
+/// Refuses an opted-in request with [`floor_not_reached`] if one of its items reads `max_version`
+/// with `at_checkpoint` while `upper_bound`, the checkpoint every rpc index has committed, is
+/// below the request's `floor`. Such a read selects the newest version at or below
+/// `max_version` among those written up to that bound, so its answer depends on every checkpoint
+/// up to the bound, not only on `at_checkpoint`. Below the floor, it could miss a version the
+/// client has already seen. The wait layer admits the request at the Tip height, which the rpc
+/// indexes can trail. A replica whose indexes have reached the floor answers the retry.
+fn refuse_max_version_selected_below_floor(
+    requests: &[(Address, ObjectSelector)],
+    upper_bound: &AtCheckpointUpperBound,
+    floor: u64,
+) -> Result<(), RpcError> {
+    let highest_indexed = upper_bound.highest_indexed();
+    let selects_up_to_the_bound = requests.iter().any(|(_, selector)| {
+        matches!(
+            selector,
+            ObjectSelector::MaxVersion {
+                at_checkpoint: Some(_),
+                ..
+            }
+        )
+    });
+    if selects_up_to_the_bound && highest_indexed < floor {
+        return Err(floor_not_reached(floor, Some(highest_indexed)));
+    }
+    Ok(())
 }
 
 /// Whether an exact `version` read without `at_checkpoint` may answer with `object` for a
@@ -2635,5 +2668,41 @@ mod admitted_floor_tests {
             restoring,
         )
         .unwrap();
+    }
+
+    /// An opted-in `max_version` read with `at_checkpoint` is refused as the floor not reached
+    /// while the rpc indexes are below the floor, and served once they reach it. Other reads at a
+    /// checkpoint are served below the floor.
+    #[test]
+    fn max_version_at_checkpoint_below_the_floor_is_refused_as_retryable() {
+        let id = Address::ZERO;
+        let max_version = ObjectSelector::MaxVersion {
+            max_version: 3,
+            at_checkpoint: Some(2),
+        };
+        let version = ObjectSelector::Version {
+            version: 3,
+            at_checkpoint: Some(2),
+        };
+        let refuse = |selectors: &[ObjectSelector], highest_indexed| {
+            let requests = selectors
+                .iter()
+                .map(|selector| (id, *selector))
+                .collect::<Vec<_>>();
+            refuse_max_version_selected_below_floor(
+                &requests,
+                &AtCheckpointUpperBound::new(highest_indexed),
+                7,
+            )
+        };
+
+        for highest_indexed in [5, 6] {
+            let status = refuse(&[version, max_version], highest_indexed)
+                .unwrap_err()
+                .into_status_proto();
+            assert_floor_not_reached(&status, 7, highest_indexed + 1);
+        }
+        refuse(&[version, max_version], 7).unwrap();
+        refuse(&[version, ObjectSelector::AtCheckpoint(2)], 5).unwrap();
     }
 }
