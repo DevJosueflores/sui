@@ -303,6 +303,9 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
     })
     .await;
 
+    // Each iteration's floor is above the previous listing's stamp, so every iteration reads a
+    // newer checkpoint.
+    let mut floor = 0;
     let mut height = 0;
     for _ in 0..10 {
         let (metadata, response, _) = client
@@ -312,12 +315,13 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
                     "summary.epoch",
                     "summary.timestamp",
                 ])),
-                "0",
+                &floor.to_string(),
             ))
             .await
             .unwrap()
             .into_parts();
         height = stamp(&metadata).expect("an answer is stamped");
+        assert!(height >= floor, "stamped {height} below the floor {floor}");
         let checkpoint = response.checkpoint.unwrap();
         assert_eq!(checkpoint.sequence_number.unwrap(), height);
         let summary = checkpoint.summary.unwrap();
@@ -358,6 +362,7 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
         // Every checkpoint holds at least one transaction, so a listing that covers every
         // checkpoint up to its stamp lists a transaction of the stamped checkpoint.
         assert_eq!(highest_listed, Some(listing_stamp));
+        floor = listing_stamp + 1;
     }
 
     let status = client
@@ -385,6 +390,7 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
     })
     .await;
 
+    let mut floor = 0;
     for _ in 0..10 {
         // The consensus commit prologue writes the clock, so its newest version is recent.
         let response = client
@@ -392,11 +398,12 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
                 GetObjectRequest::new(&"0x6".parse().unwrap()).with_read_mask(
                     FieldMask::from_paths(["previous_transaction", "version", "display"]),
                 ),
-                "0",
+                &floor.to_string(),
             ))
             .await
             .unwrap();
         let height = stamp(response.metadata()).expect("an answer is stamped");
+        assert!(height >= floor, "stamped {height} below the floor {floor}");
         let previous_transaction = response
             .into_inner()
             .object
@@ -431,6 +438,9 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
             ))
             .await
             .expect("a History read at a floor raised by a live read waits instead of refusing");
-        assert!(stamp(transactions.metadata()).unwrap() >= height);
+        let history_stamp = stamp(transactions.metadata()).unwrap();
+        assert!(history_stamp >= height);
+        // The next iteration reads a newer checkpoint.
+        floor = history_stamp + 1;
     }
 }
