@@ -550,7 +550,10 @@ pub enum NotReadyCause {
     /// The requested checkpoint is within the configured retained range for state reads, but this
     /// replica does not hold it yet (for example while refilling after a restart).
     CheckpointUnavailable,
-    /// An indexed object version could not be loaded during a checkpoint-pinned state read.
+    /// Pruning has passed data a read needs: an indexed object version could not be loaded
+    /// during a checkpoint-pinned state read, or the record that places the transaction that
+    /// wrote an exact version is pruned while the lowest available checkpoint is above the
+    /// height the request was admitted at. A retry is admitted at a later height.
     PruningRace,
 }
 
@@ -892,10 +895,10 @@ fn object_from_newest_entry(
 /// an epoch that ended between the reads is placed by its checkpoint. A pruned record belongs to
 /// a checkpoint below the lowest available checkpoint, which pruning raises in the same write as
 /// it deletes the record; read after the record, it places the transaction at or below
-/// `checkpoint` if it is at most `checkpoint + 1`. Above that, the node cannot tell, as for any
-/// read as of a checkpoint below its floor: [`below_serving_floor`] with the lowest checkpoint
-/// whose state is intact. A store that does not track its current epoch places such a
-/// transaction at no checkpoint.
+/// `checkpoint` if it is at most `checkpoint + 1`. Above that, the node cannot tell until it
+/// serves a later checkpoint, so the read is refused as [`NotReadyCause::PruningRace`], which a
+/// retry admitted at a later height passes. A store that does not track its current epoch places
+/// such a transaction at no checkpoint.
 pub(crate) fn written_at_or_before(
     reader: &dyn RpcStateReader,
     transaction: &TransactionDigest,
@@ -912,7 +915,14 @@ pub(crate) fn written_at_or_before(
                 if lowest_available <= checkpoint.saturating_add(1) {
                     Ok(true)
                 } else {
-                    Err(below_serving_floor(lowest_available - 1))
+                    Err(not_ready(
+                        NotReadyCause::PruningRace,
+                        format!(
+                            "the checkpoint record of transaction {transaction} is pruned, and \
+                             the lowest available checkpoint {lowest_available} is above \
+                             checkpoint {checkpoint}; retry"
+                        ),
+                    ))
                 }
             }
         },
@@ -1077,8 +1087,6 @@ pub(crate) mod tests {
         let in_flight = TransactionDigest::new([2; 32]);
         store.current_epoch = Some((0, vec![in_checkpoint_1, in_flight]));
 
-        use crate::ledger_history::query_options::assert_below_serving_floor_error;
-
         assert!(!written_at_or_before(&store, &in_checkpoint_1, 0).unwrap());
         assert!(written_at_or_before(&store, &in_checkpoint_1, 1).unwrap());
 
@@ -1091,7 +1099,12 @@ pub(crate) mod tests {
 
         // Pruned past the checkpoint after `checkpoint`, the record no longer places it.
         store.lowest_available_checkpoint = 5;
-        assert_below_serving_floor_error(written_at_or_before(&store, &pruned, 3).unwrap_err(), 4);
+        assert_refusal(
+            written_at_or_before(&store, &pruned, 3).unwrap_err(),
+            tonic::Code::Unavailable,
+            ErrorReason::NotReady,
+            "pruning_race",
+        );
         assert!(written_at_or_before(&store, &pruned, 4).unwrap());
         store.lowest_available_checkpoint = 0;
 
